@@ -24,7 +24,16 @@ enum ValkorChannel {
 }
 
 /// Pobieranie historii z pamięci trackera.
-enum HistorySync { idle, requested, receiving, done }
+enum HistorySync {
+  idle,
+  requested,
+  receiving,
+  done,
+
+  /// 0.27.4: tracker nie odpowiedział na prośbę o historię mimo ponowień
+  /// (0.27.3 zostawało wtedy w „requested” bez końca – test 29.11).
+  failed
+}
 
 class ValkorSession {
   /// Usługa Valkor znaleziona w urządzeniu.
@@ -111,14 +120,81 @@ class ValkorSession {
 
   void noteHistoryReject(String why) => historyRejectReasons[why] = (historyRejectReasons[why] ?? 0) + 1;
 
+  /// Ponowienia prośby o historię bez odpowiedzi (0.27.4) i ile razy pobieranie
+  /// skończyło się bez odpowiedzi trackera.
+  int historyRetries = 0, historyTimeouts = 0;
+  DateTime? historyLastRequestAt;
+  static const historyAckWaitSec = 3, historyMaxRetries = 3, historyGiveUpSec = 15;
+
   void onHistoryRequested(DateTime t) {
     historySyncRequestedAt = t;
+    historyLastRequestAt = t;
     historySync = HistorySync.requested;
     historyExpected = null;
     historyReceivedThisSync = 0;
     historyLastAt = null;
+    historyRetryThisSync = 0;
+    historyUnacked = 0;
     historySyncs++;
   }
+
+  int historyRetryThisSync = 0;
+
+  /// Czy ponowić prośbę o historię teraz (brak Ack od [historyAckWaitSec] s).
+  bool historyRetryDue(DateTime t) {
+    if (historySync != HistorySync.requested || historyExpected != null || historyLastAt != null) return false;
+    if (historyRetryThisSync >= historyMaxRetries) return false;
+    final last = historyLastRequestAt;
+    return last != null && t.difference(last).inMilliseconds >= historyAckWaitSec * 1000;
+  }
+
+  void onHistoryRetry(DateTime t) {
+    historyRetryThisSync++;
+    historyRetries++;
+    historyLastRequestAt = t;
+  }
+
+  /// Protokół 1.3: potwierdzanie odebranej historii. [historyUnacked] = pakiety
+  /// historyczne odebrane od ostatniego HistoryAck (także odrzucone i duplikaty –
+  /// potwierdzamy odbiór, nie przyjęcie do trasy).
+  bool historyExplicitAck = false;
+  int historyUnacked = 0, historyAcksSent = 0, historyAckedTotal = 0;
+  ValkorHistorySync? historySyncFw;
+  DateTime? historySyncFwAt;
+  static const historyAckEvery = 20;
+
+  /// Ile potwierdzić teraz (0 = nic): co [historyAckEvery] pakietów albo gdy
+  /// tracker czeka na potwierdzenie.
+  int historyAckDue() {
+    if (!historyExplicitAck || historyUnacked == 0) return 0;
+    final fw = historySyncFw;
+    final waiting = fw != null && fw.state == ValkorHistorySync.waitingAck;
+    return historyUnacked >= historyAckEvery || waiting ? historyUnacked : 0;
+  }
+
+  void onHistoryAckSent(int n) {
+    historyUnacked -= n;
+    if (historyUnacked < 0) historyUnacked = 0;
+    historyAcksSent++;
+    historyAckedTotal += n;
+  }
+
+  void onHistorySyncPacket(ValkorHistorySync s, DateTime t) {
+    historySyncFw = s;
+    historySyncFwAt = t;
+    if (s.finished && (historySync == HistorySync.requested || historySync == HistorySync.receiving)) {
+      historySync = HistorySync.done;
+      historyDoneAt = t;
+    }
+  }
+
+  /// Stan odbiornika GNSS z trackera (protokół 1.3).
+  ValkorGnssHealthPacket? gnssHealth;
+  DateTime? gnssHealthAt;
+  ValkorAck? lastGnssControlAck;
+  DateTime? lastGnssControlAt;
+  bool get supportsGnssHealth => ((info?.capabilities ?? 0) & ValkorCap.gnssHealth) != 0;
+  bool get supportsHistoryAck => ((info?.capabilities ?? 0) & ValkorCap.historyAck) != 0;
 
   void onHistoryAck(int count, DateTime t) {
     historyExpected = count;
@@ -132,13 +208,21 @@ class ValkorSession {
 
   void onHistoryPacket(DateTime t) {
     historyReceivedThisSync++;
+    historyUnacked++;
     historyLastAt = t;
     historySync = HistorySync.receiving;
   }
 
   /// Koniec pobierania: wszystko, co tracker zapowiedział, albo 3 s ciszy.
+  /// Protokół 1.3: koniec wyznacza pakiet HistorySync (stan zakończona / pusta).
   bool historyDoneDue(DateTime t) {
     if (historySync != HistorySync.receiving && historySync != HistorySync.requested) return false;
+    // Tryb jawnego potwierdzania: koniec tylko z pakietu HistorySync (onHistorySyncPacket),
+    // chyba że tracker przestał nadawać na dłużej (15 s ciszy).
+    if (historyExplicitAck) {
+      final last = historyLastAt ?? historySyncRequestedAt;
+      return last != null && historyExpected != null && t.difference(last).inSeconds >= historyGiveUpSec;
+    }
     final exp = historyExpected;
     if (exp != null && exp < 255 && historyReceivedThisSync >= exp && historyReceivedThisSync > 0) return true;
     final last = historyLastAt ?? historySyncRequestedAt;
@@ -147,6 +231,19 @@ class ValkorSession {
 
   void onHistoryDone(DateTime t) {
     historySync = HistorySync.done;
+    historyDoneAt = t;
+  }
+
+  /// Brak jakiejkolwiek odpowiedzi trackera na prośbę o historię mimo ponowień.
+  bool historyGiveUpDue(DateTime t) {
+    if (historySync != HistorySync.requested || historyExpected != null || historyLastAt != null) return false;
+    final first = historySyncRequestedAt;
+    return first != null && historyRetryThisSync >= historyMaxRetries && t.difference(first).inSeconds >= historyGiveUpSec;
+  }
+
+  void onHistoryGiveUp(DateTime t) {
+    historySync = HistorySync.failed;
+    historyTimeouts++;
     historyDoneAt = t;
   }
 
@@ -226,6 +323,8 @@ class ValkorSession {
   void onDetected(DateTime t, {int? mtu}) {
     detectedThisConnectionAt = t;
     detailRequested = false;
+    historyExplicitAck = false;
+    historyUnacked = 0;
     subscribedAt = null;
     subscribeError = null;
     lastRxThisConnection = null;
@@ -281,6 +380,7 @@ class ValkorSession {
     historyRecovered = historyRejected = historyDuplicates = historyBeforeLive = 0;
     historyRejectReasons.clear();
     historySyncs = 0;
+    historyRetries = historyTimeouts = 0;
     reinits = 0;
   }
 
@@ -389,6 +489,8 @@ class ValkorSession {
         'valkor_fw_od_startu;temperatura_c;${p.tempC ?? ''}',
       ],
       ...trackerLinkCsv(),
+      ...gnssHealthCsv(),
+      ...historySyncCsv(),
       if (s != null) 'valkor;bateria_proc;${s.batteryPct ?? ''}',
       'valkor;bateria_mv;${batteryMv ?? s?.batteryMv ?? ''}',
     ];
@@ -419,6 +521,80 @@ class ValkorSession {
     ];
   }
 
+  /// Stan odbiornika GNSS (pakiet GnssHealth, firmware 0.1.3+).
+  List<String> gnssHealthCsv() {
+    final g = gnssHealth;
+    if (g == null) return ['valkor_gnss;pakiet_gnsshealth;niedostepne'];
+    String sec(int? ms) => ms == null ? '' : (ms / 1000).toStringAsFixed(1);
+    return [
+      'valkor_gnss;stan;${g.state.csv}',
+      'valkor_gnss;stan_diagnoza;${g.state.category}',
+      'valkor_gnss;blokada_wylaczenia;${g.keepEnabled ? 1 : 0}',
+      'valkor_gnss;wlaczony_przez_firmware_przy_starcie;${g.forcedAtBoot ? 1 : 0}',
+      'valkor_gnss;tryb_gps_w_ustawieniach;${switch (g.configMode) { 0 => 'wylaczony', 1 => 'wlaczony', 2 => 'brak', _ => '' }}',
+      'valkor_gnss;zasilanie_sterownika;${g.powerState ?? ''}',
+      'valkor_gnss;model_odbiornika;${g.model ?? ''}',
+      'valkor_gnss;bajty_uart_od_startu;${g.bytes}',
+      'valkor_gnss;linie_nmea_od_startu;${g.sentences}',
+      'valkor_gnss;cisza_uart_s;${sec(g.silenceMs)}',
+      'valkor_gnss;najdluzsza_cisza_s;${g.maxSilenceS}',
+      'valkor_gnss;start_przyczyna;${ValkorGnssHealthPacket.startKindCsv(g.startKind)}',
+      'valkor_gnss;start_wiek_s;${g.startAgeS ?? ''}',
+      'valkor_gnss;ttff_ostatni_s;${sec(g.ttffLastMs)}',
+      'valkor_gnss;ttff_start_s;${sec(g.ttffBootMs)}',
+      'valkor_gnss;pomiary_od_startu_odbiornika;${g.fixesSinceStart}',
+      'valkor_gnss;odzyskiwanie_auto_proby;${g.autoAttempts}',
+      'valkor_gnss;odzyskiwanie_auto_udane;${g.autoSuccess}',
+      'valkor_gnss;restarty_reczne;${g.manualRequests}',
+      'valkor_gnss;ostatnie_odzyskiwanie_wynik;${switch (g.lastResult) { 1 => 'dane_wrocily', 2 => 'brak_danych', _ => '' }}',
+      'valkor_gnss;ostatnie_odzyskiwanie_poziom;${g.lastLevel == 0 ? '' : g.lastLevel}',
+      'valkor_gnss;ostatnie_odzyskiwanie_wiek_s;${g.lastRecoveryAgeS ?? ''}',
+      'valkor_gnss;wejscia_brak_danych;${g.noDataEvents}',
+      'valkor_gnss;wejscia_wylaczony;${g.disabledEvents}',
+    ];
+  }
+
+  List<String> historySyncCsv() {
+    final h = historySyncFw;
+    return [
+      'valkor_historia;ponowienia_prosby;$historyRetries',
+      'valkor_historia;brak_odpowiedzi_trackera;$historyTimeouts',
+      'valkor_historia;potwierdzanie_jawne;${historyExplicitAck ? 1 : 0}',
+      'valkor_historia;potwierdzenia_wyslane;$historyAcksSent',
+      'valkor_historia;potwierdzone_wpisy;$historyAckedTotal',
+      if (h == null)
+        'valkor_historia;pakiet_historysync;niedostepne'
+      else ...[
+        'valkor_historia;stan_w_trackerze;${h.stateCsv}',
+        'valkor_historia;zapowiedziane;${h.announced}',
+        'valkor_historia;wyslane_w_pobraniu;${h.sentThisSync}',
+        'valkor_historia;do_wyslania;${h.unsent}',
+        'valkor_historia;w_drodze;${h.inflight}',
+        'valkor_historia;pojemnosc;${h.capacity}',
+        'valkor_historia;najstarszy_utc;${h.oldest?.toIso8601String() ?? ''}',
+        'valkor_historia;najnowszy_utc;${h.newest?.toIso8601String() ?? ''}',
+        'valkor_historia;nadpisane_od_ostatniego_pobrania;${h.overwrittenSinceSync}',
+        'valkor_historia;nadpisane_od_startu;${h.overwrittenTotal}',
+      ],
+    ];
+  }
+
+  /// Opis stanu odbiornika dla użytkownika.
+  static String gnssHealthText(ValkorGnssHealth s) => switch (s) {
+        ValkorGnssHealth.disabledByConfig => tr('GPS wyłączony w ustawieniach trackera'),
+        ValkorGnssHealth.notPresent => tr('Tracker nie wykrył odbiornika GPS'),
+        ValkorGnssHealth.initializing => tr('Uruchamianie odbiornika GPS'),
+        ValkorGnssHealth.poweredDown => tr('Odbiornik GPS uśpiony (tryb ECO)'),
+        ValkorGnssHealth.starting => tr('Odbiornik GPS startuje'),
+        ValkorGnssHealth.noData => tr('Brak komunikacji z odbiornikiem GPS (NMEA)'),
+        ValkorGnssHealth.badData => tr('Błędne dane z odbiornika GPS (NMEA)'),
+        ValkorGnssHealth.noFix => tr('Szukanie satelitów'),
+        ValkorGnssHealth.fix => tr('Prawidłowa pozycja GPS'),
+        ValkorGnssHealth.recovering => tr('Odzyskiwanie GPS'),
+        ValkorGnssHealth.failed => tr('Odbiornik GPS nie odpowiada – automatyczne próby wyczerpane'),
+        ValkorGnssHealth.unknown => tr('Stan GPS nieznany'),
+      };
+
   /// Wiersze do ekranu diagnostyki (etykieta, wartość).
   List<(String, String)> rows() {
     final i = info, d = diag, b = buildInfo, p = perf;
@@ -426,6 +602,21 @@ class ValkorSession {
     final m = stats.medianLiveInterval;
     return [
       (tr('Firmware'), firmware == null ? '–' : 'Valkor Track $firmware${i == null ? '' : ' (Meshtastic ${i.upstream})'}'),
+      if (gnssHealth != null) ...[
+        (tr('Stan odbiornika GPS'), gnssHealthText(gnssHealth!.state)),
+        (tr('NMEA z odbiornika: bajty / linie'), '${gnssHealth!.bytes} / ${gnssHealth!.sentences}'),
+        if (gnssHealth!.keepEnabled) (tr('Blokada wyłączenia GPS'), tr('włączona (3 kliknięcia nie wyłączają GPS)')),
+        if (gnssHealth!.forcedAtBoot) (tr('Przy starcie'), tr('GPS był wyłączony – firmware go włączył')),
+        if (gnssHealth!.startKind == 6) (tr('Ostatnie włączenie GPS'), tr('automatycznie przez firmware')),
+        if (gnssHealth!.ttffBootMs != null)
+          (tr('Czas do pierwszej pozycji po starcie'), tr('{0} s', [s1(gnssHealth!.ttffBootMs! / 1000)])),
+        if (gnssHealth!.autoAttempts + gnssHealth!.manualRequests > 0)
+          (tr('Restarty GPS: auto (udane) / ręczne'),
+              '${gnssHealth!.autoAttempts} (${gnssHealth!.autoSuccess}) / ${gnssHealth!.manualRequests}'),
+      ],
+      if (historySync == HistorySync.failed) (tr('Historia'), tr('tracker nie odpowiedział na prośbę o historię')),
+      if (historySyncFw != null && historySyncFw!.overwrittenSinceSync > 0)
+        (tr('Historia nadpisana (najstarsze pomiary)'), '${historySyncFw!.overwrittenSinceSync}'),
       if (b != null) (tr('Kompilacja firmware'), '${b.buildId} · ${b.commit} · ${tr('protokół')} ${b.protocol}'),
       if (i != null) (tr('Urządzenie'), i.hwName),
       (tr('Tryb w trackerze'), deviceMode == null ? '–' : deviceMode!.name.toUpperCase()),

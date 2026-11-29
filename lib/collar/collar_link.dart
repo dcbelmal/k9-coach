@@ -1152,6 +1152,7 @@ class CollarLink extends ChangeNotifier {
       recovery.onHistoryDone(now);
       notifyListeners();
     }
+    _historyHousekeeping(now);
     switch (recoveryActionDue(now)) {
       case RecoveryAction.resubscribe:
         recovery.resubscribes++;
@@ -1482,13 +1483,93 @@ class CollarLink extends ChangeNotifier {
     try {
       await _writeValkor(valkorCommand(ValkorCmd.getInfo, token: 1));
       await _writeValkor(valkorCommand(ValkorCmd.setMode, token: 2, arg: valkorModeFor(mode).code));
+      final v = valkor!;
+      // 0.27.4: przy ponownym połączeniu możliwości trackera są już znane – tryb
+      // szczegółów (i jawnego potwierdzania historii) włączamy PRZED prośbą o historię.
+      if (v.supportsDetail && !v.detailRequested) {
+        v.detailRequested = true;
+        await _writeValkor(valkorCommand(ValkorCmd.setDetail, token: 4, arg: _detailArg(v)));
+      }
       if (sync) {
-        valkor!.onHistoryRequested(DateTime.now());
-        await _writeValkor(valkorCommand(ValkorCmd.syncHistory, token: 3));
+        v.onHistoryRequested(DateTime.now());
+        await _writeValkor(valkorCommand(ValkorCmd.syncHistory, token: _nextToken()));
       }
     } catch (e) {
       diag.lastError = tr('Kanał Valkor: {0}', [CollarDiagnostics.bleErrorText(e)]);
     }
+  }
+
+  int _token = 10;
+
+  /// Token komendy (protokół 1.3 odsyła go w Ack): 10–250, nigdy 0–9 (stałe tokeny startu).
+  int _nextToken() {
+    _token = _token >= 250 ? 10 : _token + 1;
+    return _token;
+  }
+
+  /// SET_DETAIL: bit0 szczegóły, bit1 jawne potwierdzanie historii (protokół 1.3).
+  static int _detailArg(ValkorSession v) => v.supportsHistoryAck ? 3 : 1;
+
+  /// Ponowienie prośby o historię i potwierdzenia odebranej historii (co 1 s z [_tickPoll]).
+  void _historyHousekeeping(DateTime now) {
+    final v = valkor;
+    if (v == null) return;
+    if (v.historyRetryDue(now)) {
+      v.onHistoryRetry(now);
+      diag.addBleEvent(now, BleEvent.valkorReinit, tr('ponowienie prośby o historię'));
+      unawaited(_writeValkor(valkorCommand(ValkorCmd.syncHistory, token: _nextToken())).catchError((Object _) {}));
+    } else if (v.historyGiveUpDue(now)) {
+      v.onHistoryGiveUp(now);
+      recovery.onHistoryDone(now);
+      notifyListeners();
+    }
+    _sendHistoryAck();
+  }
+
+  void _sendHistoryAck() {
+    final v = valkor;
+    if (v == null) return;
+    final n = v.historyAckDue();
+    if (n <= 0) return;
+    final k = n > 0xFFFF ? 0xFFFF : n;
+    v.onHistoryAckSent(k);
+    unawaited(_writeValkor(valkorCommand(ValkorCmd.historyAck, token: _nextToken(), arg16: k)).catchError((Object _) {
+      v.historyUnacked += k; // nie dotarło – potwierdzimy przy następnej okazji
+    }));
+  }
+
+  /// Restart / włączenie odbiornika GNSS w trackerze (panel deweloperski,
+  /// protokół 1.3). [what]: 1 restart, 2 restart z RESET, 3 włącz.
+  /// Zwraca null po wysłaniu albo opis, dlaczego nie można.
+  Future<String?> gnssControl(int what) async {
+    final v = valkor;
+    if (v == null || state != CollarState.connected) return tr('Najpierw połącz tracker Valkor.');
+    if (!v.supportsGnssHealth) return tr('Ten firmware nie ma restartu GNSS (wymagany Valkor Track 0.1.3).');
+    try {
+      v.lastGnssControlAt = DateTime.now();
+      await _writeValkor(valkorCommand(ValkorCmd.gnssControl, token: _nextToken(), arg: what));
+      return null;
+    } catch (e) {
+      return CollarDiagnostics.bleErrorText(e);
+    }
+  }
+
+  /// Dlaczego tracker nie podaje pozycji – przyczyna po stronie odbiornika GNSS
+  /// (null = brak znanego problemu). Firmware 0.1.3: pakiet GnssHealth;
+  /// starsze: ustawienie `gps_mode` z konfiguracji Meshtastic i liczniki NMEA.
+  String? gnssProblem(DateTime now) {
+    final v = valkor;
+    final g = v?.gnssHealth;
+    if (g != null && g.state.receiverFault) return ValkorSession.gnssHealthText(g.state);
+    if (g != null && g.state == ValkorGnssHealth.recovering) return ValkorSession.gnssHealthText(g.state);
+    if (g == null && config.known && config.gpsMode == 0) {
+      return tr('GPS wyłączony w ustawieniach trackera (np. 3 kliknięcia przycisku)');
+    }
+    final p = v?.perf, d = v?.diag;
+    if (g == null && p != null && d != null && p.nmeaOk == 0 && p.nmeaBad == 0 && d.uptimeS >= 60) {
+      return tr('Brak danych z odbiornika GPS (0 zdań NMEA) – sprawdź, czy GPS nie jest wyłączony (3 kliknięcia przycisku)');
+    }
+    return null;
   }
 
   Future<void> _writeValkor(Uint8List data) async {
@@ -1520,6 +1601,8 @@ class CollarLink extends ChangeNotifier {
       ValkorFixDetail d => d.h,
       ValkorGnssStats g => g.h,
       ValkorTrackerLink l => l.h,
+      ValkorGnssHealthPacket g => g.h,
+      ValkorHistorySync s => s.h,
       ValkorUnknown u => u.h,
       _ => null,
     };
@@ -1567,7 +1650,7 @@ class CollarLink extends ChangeNotifier {
         // Firmware 0.1.1 nie ma tej możliwości – nic nie wysyłamy.
         if (v.supportsDetail && !v.detailRequested) {
           v.detailRequested = true;
-          unawaited(_writeValkor(valkorCommand(ValkorCmd.setDetail, token: 4, arg: 1)).catchError((Object err) {
+          unawaited(_writeValkor(valkorCommand(ValkorCmd.setDetail, token: 4, arg: _detailArg(v))).catchError((Object err) {
             v.detailRequested = false;
             diag.lastError = tr('Kanał Valkor: {0}', [CollarDiagnostics.bleErrorText(err)]);
           }));
@@ -1579,6 +1662,17 @@ class CollarLink extends ChangeNotifier {
         v.gnssStats = g;
       case ValkorTrackerLink l:
         v.onTrackerLink(l);
+      case ValkorGnssHealthPacket g:
+        v.gnssHealth = g;
+        v.gnssHealthAt = t;
+        if (g.state.receiverFault || g.state == ValkorGnssHealth.recovering) {
+          nodes[node]!.qValkor.noFix(everHadFix: g.ttffBootMs != null || g.ttffLastMs != null);
+        }
+      case ValkorHistorySync s:
+        final was = v.historySync;
+        v.onHistorySyncPacket(s, t);
+        if (was != HistorySync.done && v.historySync == HistorySync.done) recovery.onHistoryDone(t);
+        if (s.state == ValkorHistorySync.waitingAck) _sendHistoryAck();
       case ValkorDiag d:
         v.onDiag(d);
       case ValkorPerf p:
@@ -1588,6 +1682,8 @@ class CollarLink extends ChangeNotifier {
       case ValkorAck a:
         v.lastAck = a;
         if (a.command == ValkorCmd.syncHistory) v.onHistoryAck(a.value, t);
+        if (a.command == ValkorCmd.setDetail && a.ok) v.historyExplicitAck = (a.value & 2) != 0;
+        if (a.command == ValkorCmd.gnssControl) v.lastGnssControlAck = a;
     }
     notifyListeners();
   }
