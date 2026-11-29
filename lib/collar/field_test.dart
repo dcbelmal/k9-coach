@@ -10,6 +10,8 @@ import '../l10n/l10n.dart';
 import 'app_state.dart';
 import 'collar_link.dart';
 import 'distance_view.dart';
+import '../gps/dog_stats.dart' show maxSegmentSpeedMs;
+import '../gps/recorder.dart';
 
 enum FieldTestKind {
   standstill('postoj', 'Test postoju'),
@@ -568,6 +570,15 @@ class FieldTest {
       'dynamiczny;droga_psa_m;${n(dy.dogPathM)}',
       'dynamiczny;droga_telefonu_m;${n(dy.phonePathM)}',
       'dynamiczny;max_predkosc_m_s;${n(dy.maxSpeedMs, 2)}',
+      // 0.27.4: te same liczby co podsumowanie treningu (jedna definicja). Wiersze wyżej
+      // „droga_psa_m” i „max_predkosc_m_s” to surowe wartości testu: suma wszystkich świeżych
+      // pozycji i chwilowa prędkość GNSS – zostają dla porównania ze starszymi CSV.
+      'dynamiczny;max_predkosc_gnss_chwilowa_m_s;${n(dy.maxSpeedMs, 2)}',
+      'trening;dystans_psa_m;${n(TrackRecorder.instance.dogMeters)}',
+      'trening;max_predkosc_odcinek_3s_m_s;${n(maxSegmentSpeedMs(TrackRecorder.instance.dogSegments), 2)}',
+      'trening;postoj_odrzucone_przesuniecia;${TrackRecorder.instance.dogTrack.stillRejected}',
+      'trening;niemozliwe_skoki;${TrackRecorder.instance.dogTrack.jumps}',
+      'trening;przebudowy_po_historii;${TrackRecorder.instance.dogTrack.rebuilds}',
       'dynamiczny;srednia_predkosc_w_ruchu_m_s;${n(dy.meanMovingSpeedMs, 2)}',
       'dynamiczny;max_odleglosc_od_telefonu_m;${n(dy.maxFromPhoneM)}',
       'dynamiczny;czas_ruchu_s;${n(dy.movingSec)}',

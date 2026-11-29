@@ -47,6 +47,33 @@ List<DogLeg> dogLegs(Track t) => [
               DogLeg(s[i - 1], s[i], _d(s[i - 1].ll, s[i].ll) / (s[i].t - s[i - 1].t)),
     ];
 
+/// Okno prędkości maksymalnej (s) – krótsze to głównie szum pozycji GNSS.
+const maxSpeedWindowSec = 3.0;
+
+/// Największa prędkość odcinka trasy: dla każdego punktu najkrótsze okno
+/// kolejnych odcinków trwające ≥ [maxSpeedWindowSec] (bez przerw > 120 s
+/// i niemożliwych skoków), prędkość = dystans po trasie / czas okna.
+double? maxSegmentSpeedMs(List<List<TrackPoint>> segments) {
+  double? best;
+  for (final s in segments) {
+    for (var i = 0; i < s.length - 1; i++) {
+      var m = 0.0;
+      for (var j = i + 1; j < s.length; j++) {
+        final dt = s[j].t - s[j - 1].t;
+        final d = _d(s[j - 1].ll, s[j].ll);
+        if (dt <= 0 || dt > 120 || d / dt > _maxSpeed) break;
+        m += d;
+        final w = s[j].t - s[i].t;
+        if (w >= maxSpeedWindowSec) {
+          best = math.max(best ?? 0, m / w);
+          break;
+        }
+      }
+    }
+  }
+  return best;
+}
+
 /// Przedział intensywności: 0 = stęp/postój, 1 = kłus, 2 = galop, 3 = sprint.
 int intensityBand(double speedMs) => speedMs < 1.5
     ? 0
@@ -59,7 +86,12 @@ int intensityBand(double speedMs) => speedMs < 1.5
 /// Statystyki psa z jednego treningu (z obroży GPS).
 class DogStats {
   final double dogMeters, handlerMeters;
-  final double? avgSpeedMs, maxSpeedMs;
+
+  /// [maxSpeedMs] – prędkość odcinka: dystans trasy / czas w oknie co najmniej
+  /// [maxSpeedWindowSec] s (ta sama definicja w podsumowaniu, historii,
+  /// statystykach i CSV). [maxGnssSpeedMs] – największa chwilowa prędkość
+  /// podana przez odbiornik GNSS (Doppler), osobno, bo bywa wyższa niż odcinek.
+  final double? avgSpeedMs, maxSpeedMs, maxGnssSpeedMs;
   final double? avgFromHandlerM, maxFromHandlerM;
   final double activeSec, restSec;
 
@@ -82,6 +114,7 @@ class DogStats {
     required this.handlerMeters,
     this.avgSpeedMs,
     this.maxSpeedMs,
+    this.maxGnssSpeedMs,
     this.avgFromHandlerM,
     this.maxFromHandlerM,
     required this.activeSec,
@@ -102,7 +135,6 @@ class DogStats {
   static DogStats of(Track t) {
     final legs = dogLegs(t);
     var active = 0.0, rest = 0.0;
-    double? maxSpeed;
     final speeds = <(double, double)>[];
     final dts = <double>[];
     for (final l in legs) {
@@ -113,9 +145,16 @@ class DogStats {
       } else {
         rest += dt;
       }
-      // Maksimum tylko z odcinków ≥ 3 s – krótsze to głównie szum GPS.
-      if (dt >= 3) maxSpeed = math.max(maxSpeed ?? 0, l.speedMs);
       speeds.add(((l.a.t + l.b.t) / 2, l.speedMs));
+    }
+    // 0.27.4: maksimum z okien ≥ 3 s złożonych z kolejnych odcinków. W 0.27.3
+    // liczyły się tylko pojedyncze odcinki ≥ 3 s – przy pomiarze co 1 s (SPORT)
+    // szybki bieg (punkty co 1 s) w ogóle nie wchodził do maksimum.
+    final maxSpeed = maxSegmentSpeedMs(t.dogSegments);
+    double? maxGnss;
+    for (final p in t.dog) {
+      final v = p.speed;
+      if (v != null && v >= 0 && v <= _maxSpeed) maxGnss = math.max(maxGnss ?? 0, v);
     }
     final dogSec = t.dogSeconds;
     final dogM = t.dogMeters;
@@ -148,6 +187,7 @@ class DogStats {
       handlerMeters: t.meters,
       avgSpeedMs: dogSec > 0 ? dogM / dogSec : null,
       maxSpeedMs: maxSpeed,
+      maxGnssSpeedMs: maxGnss,
       avgFromHandlerM: avgFrom,
       maxFromHandlerM: maxFrom,
       activeSec: active,
