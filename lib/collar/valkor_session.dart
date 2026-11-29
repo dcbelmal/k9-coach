@@ -1,6 +1,7 @@
 // Stan połączenia z trackerem z firmware Valkor Track (bezpośredni kanał GPS
 // przez Bluetooth). Tworzony, gdy po połączeniu urządzenie ma usługę Valkor;
 // bez niej aplikacja działa jak dotąd, tylko przez protokół Meshtastic.
+import 'battery_track.dart';
 import '../l10n/l10n.dart';
 import 'mesh_proto.dart';
 import 'valkor_proto.dart';
@@ -60,6 +61,9 @@ class ValkorSession {
   ValkorPosition? lastPosition;
   DateTime? lastPositionAt;
   int? batteryMv;
+
+  /// 0.27.4: bateria w tej sesji (wygładzenie, spadek).
+  final battery = BatteryTrack();
 
   /// Rzeczywiste MTU połączenia (null = nieznane, np. iOS).
   int? mtu;
@@ -493,6 +497,7 @@ class ValkorSession {
       ...historySyncCsv(),
       if (s != null) 'valkor;bateria_proc;${s.batteryPct ?? ''}',
       'valkor;bateria_mv;${batteryMv ?? s?.batteryMv ?? ''}',
+      ...battery.csvLines(),
     ];
   }
 
@@ -617,6 +622,10 @@ class ValkorSession {
       if (historySync == HistorySync.failed) (tr('Historia'), tr('tracker nie odpowiedział na prośbę o historię')),
       if (historySyncFw != null && historySyncFw!.overwrittenSinceSync > 0)
         (tr('Historia nadpisana (najstarsze pomiary)'), '${historySyncFw!.overwrittenSinceSync}'),
+      if (battery.pct != null || battery.mv != null)
+        (tr('Bateria trackera (mediana 60 s)'),
+            '${battery.pct == null ? '–' : '${battery.pct} %'} · ${battery.mv ?? '–'} mV'
+                '${battery.dropPctPerHour == null ? '' : ' · ${tr('spadek {0} %/h w tej sesji', [battery.dropPctPerHour!.toStringAsFixed(1).replaceAll('.', ',')])}'}'),
       if (b != null) (tr('Kompilacja firmware'), '${b.buildId} · ${b.commit} · ${tr('protokół')} ${b.protocol}'),
       if (i != null) (tr('Urządzenie'), i.hwName),
       (tr('Tryb w trackerze'), deviceMode == null ? '–' : deviceMode!.name.toUpperCase()),

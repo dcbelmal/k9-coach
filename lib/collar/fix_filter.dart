@@ -749,6 +749,30 @@ class CollarDiagnostics {
   /// z nich wystąpiło, gdy połączenie było już zerwane (skutek utraty, nie
   /// osobny problem).
   final Map<String, int> bleErrorCodes = {};
+
+  /// 0.27.4: rozłączenia wg przyczyny podanej przez system.
+  final Map<String, int> disconnectReasons = {};
+  DateTime? lastDisconnectAt;
+  String? lastDisconnectReason;
+
+  void noteDisconnect(String reason, [DateTime? at]) {
+    disconnectReasons[reason] = (disconnectReasons[reason] ?? 0) + 1;
+    lastDisconnectAt = at ?? DateTime.now();
+    lastDisconnectReason = reason;
+  }
+
+  /// Krótka nazwa przyczyny rozłączenia (kody HCI Androida w nawiasie).
+  static String disconnectReason(String? code, Object? native) {
+    final n = native == null ? '' : ' $native';
+    return switch (code) {
+      'connectionTimeout' => 'utrata_zasiegu$n',
+      'deviceDisconnected' => 'tracker_zamknal$n',
+      'connectionFailed' => 'nieudane_polaczenie$n',
+      'connectionLimitExceeded' => 'limit_polaczen$n',
+      null => 'bez_kodu$n',
+      _ => '$code$n',
+    }.trim();
+  }
   int bleErrorsWhileDown = 0;
   DateTime? lastBleErrorAt;
 
@@ -976,6 +1000,9 @@ class CollarDiagnostics {
       'bluetooth;ponowne_polaczenia;$reconnects',
       'bluetooth;bledy_wg_kodu;${bleErrorCodes.entries.map((e) => '${e.key}=${e.value}').join(',')}',
       'bluetooth;bledy_po_utracie_polaczenia;$bleErrorsWhileDown',
+      'bluetooth;rozlaczenia_wg_przyczyny;${disconnectReasons.entries.map((e) => '${e.key}=${e.value}').join(',')}',
+      'bluetooth;ostatnie_rozlaczenie;${lastDisconnectAt?.toIso8601String() ?? ''};${lastDisconnectReason ?? ''}',
+      'bluetooth;phy_rzeczywiste;niedostepne (brak API w systemie/wtyczce)',
       ...extra,
     ].join('\n');
   }
@@ -995,6 +1022,9 @@ class CollarDiagnostics {
     _lastRxAt = null;
     bleEvents.clear();
     bleErrorCodes.clear();
+    disconnectReasons.clear();
+    lastDisconnectAt = null;
+    lastDisconnectReason = null;
     bleErrorsWhileDown = 0;
     lastBleErrorAt = null;
     historical = 0;

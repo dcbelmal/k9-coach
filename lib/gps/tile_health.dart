@@ -13,7 +13,7 @@ import '../l10n/l10n.dart';
 /// Błędne kafle nie są ponawiane w kółko: po serii błędów kolejna próba
 /// za 10 s, potem 20, 40… do 120 s (kontrolowane ponawianie). Udany kafel
 /// (także z pamięci podręcznej) zeruje serię.
-class TileHealth extends ChangeNotifier {
+class TileHealth extends ChangeNotifier with WidgetsBindingObserver {
   TileHealth._();
   static final instance = TileHealth._();
 
@@ -36,15 +36,58 @@ class TileHealth extends ChangeNotifier {
   bool get failing => consecutiveErrors >= failAfter;
 
   void onError(TileImage? tile, Object error, [StackTrace? st]) {
+    _observe();
     errors++;
     consecutiveErrors++;
     lastErrorAt = DateTime.now();
     lastError = shortError(error);
-    if (failing && _timer == null) _schedule();
+    if (failing && _timer == null) {
+      _schedule();
+    } else if (!failing && _timer == null && _soft == null) {
+      // 0.27.4: pojedyncze brakujące kafle (np. chwilowy brak zasięgu przy
+      // przybliżaniu) też są ponawiane – raz, po 10 s – zamiast zostać puste.
+      _soft = Timer(const Duration(seconds: firstRetrySec), () {
+        _soft = null;
+        if (_hadErrorSinceOk) {
+          softRetries++;
+          _reset.add(null);
+        }
+      });
+    }
     _notifyLater();
   }
 
+  Timer? _soft;
+  int softRetries = 0, resumeRetries = 0;
+  bool _observing = false;
+  bool get _hadErrorSinceOk => consecutiveErrors > 0;
+
+  void _observe() {
+    if (_observing) return;
+    try {
+      WidgetsBinding.instance.addObserver(this);
+      _observing = true;
+    } catch (_) {}
+  }
+
+  /// Powrót z tła (wygaszony ekran): kafle, które nie wczytały się w tle albo
+  /// przed wygaszeniem, wczytują się od razu, a nie dopiero po przesunięciu mapy.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) onResume();
+  }
+
+  @visibleForTesting
+  void onResume() {
+    if (!_hadErrorSinceOk && !failing) return;
+    resumeRetries++;
+    _soft?.cancel();
+    _soft = null;
+    retryNow();
+  }
+
   void onLoaded(TileImage tile) {
+    _observe();
     if (tile.loadError || tile.loadFinishedAt == null) return;
     if (_counted[tile] == true) return;
     _counted[tile] = true;
@@ -115,6 +158,8 @@ class TileHealth extends ChangeNotifier {
         'mapa;kafle_bledy;$errors',
         'mapa;bledy_z_rzedu;$consecutiveErrors',
         'mapa;ponowienia;$retries',
+        'mapa;ponowienia_pojedynczych_kafli;$softRetries',
+        'mapa;ponowienia_po_powrocie_z_tla;$resumeRetries',
         'mapa;ostatni_blad;${lastError ?? ''}',
         'mapa;ostatni_kafel_ok;${lastOkAt?.toIso8601String() ?? ''}',
       ];
@@ -123,7 +168,9 @@ class TileHealth extends ChangeNotifier {
   void resetForTest() {
     _timer?.cancel();
     _timer = null;
-    loaded = errors = consecutiveErrors = retries = _backoff = 0;
+    _soft?.cancel();
+    _soft = null;
+    loaded = errors = consecutiveErrors = retries = _backoff = softRetries = resumeRetries = 0;
     lastOkAt = lastErrorAt = nextRetryAt = null;
     lastError = null;
   }

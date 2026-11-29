@@ -162,4 +162,18 @@ void main() {
       expect(await c.gnssControl(1), contains('0.1.3'));
     });
   });
+
+  group('Bluetooth: przyczyny rozłączeń', () {
+    test('kod systemu → czytelna przyczyna w CSV', () {
+      expect(CollarDiagnostics.disconnectReason('connectionTimeout', 8), 'utrata_zasiegu 8');
+      expect(CollarDiagnostics.disconnectReason('deviceDisconnected', 19), 'tracker_zamknal 19');
+      expect(CollarDiagnostics.disconnectReason(null, null), 'bez_kodu');
+      final d = CollarDiagnostics();
+      d.noteDisconnect('utrata_zasiegu 8', at(10));
+      d.noteDisconnect('utrata_zasiegu 8', at(20));
+      final csv = d.csv();
+      expect(csv, contains('bluetooth;rozlaczenia_wg_przyczyny;utrata_zasiegu 8=2'));
+      expect(csv, contains('bluetooth;phy_rzeczywiste;niedostepne'));
+    });
+  });
 }

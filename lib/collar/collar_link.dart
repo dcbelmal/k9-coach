@@ -559,7 +559,7 @@ class CollarLink extends ChangeNotifier {
   /// Czy czeka zaplanowana próba łączenia (testy).
   @visibleForTesting
   bool get retryPending => _retry?.isActive ?? false;
-  StreamSubscription<bool>? _connSub;
+  StreamSubscription<BleConnectionChange>? _connSub;
   StreamSubscription<Uint8List>? _notifySub;
   Timer? _poll;
   Timer? _retry;
@@ -827,8 +827,13 @@ class CollarLink extends ChangeNotifier {
         await _scanFor(id, const Duration(seconds: 8));
       }
       await UniversalBle.connect(id, timeout: const Duration(seconds: 20));
-      _connSub = UniversalBle.connectionStream(id).listen((up) {
-        if (!up) _onLost(why: tr('Bluetooth rozłączony'));
+      // 0.27.4: przyczyna rozłączenia z systemu (utrata zasięgu / tracker
+      // zamknął połączenie / nieudane połączenie) – do diagnostyki i CSV.
+      _connSub = UniversalBle.connectionChangeStream(id).listen((c) {
+        if (c.isConnected) return;
+        final reason = CollarDiagnostics.disconnectReason(c.errorCode?.name, c.nativeErrorCode);
+        diag.noteDisconnect(reason);
+        _onLost(why: '${tr('Bluetooth rozłączony')} ($reason)');
       });
       final services = await UniversalBle.discoverServices(id);
       if (!services.any((s) => s.uuid.toLowerCase() == MeshBle.service)) {
@@ -1627,7 +1632,8 @@ class CollarLink extends ChangeNotifier {
         recovery.onLivePosition(t);
         v.lastPosition = p;
         v.lastPositionAt = t;
-        if (p.batteryPct != null) nodes[node]!.battery = p.batteryPct;
+        v.battery.add(t, p.batteryPct, p.batteryMv);
+        if (p.batteryPct != null) nodes[node]!.battery = v.battery.pct ?? p.batteryPct;
         if (p.batteryMv != null) v.batteryMv = p.batteryMv;
         handleEvents([MeshPositionEvent(node, valkorToMesh(p), valkor: true, valkorPacket: p)], now: t);
         return; // handleEvents powiadamia słuchaczy
@@ -1642,7 +1648,8 @@ class CollarLink extends ChangeNotifier {
         if (s.gnss == ValkorGnss.searching || s.gnss == ValkorGnss.lost) {
           nodes[node]!.qValkor.noFix(everHadFix: s.lastFixAgeMs != null);
         }
-        if (s.batteryPct != null) nodes[node]!.battery = s.batteryPct;
+        v.battery.add(t, s.batteryPct, s.batteryMv);
+        if (s.batteryPct != null) nodes[node]!.battery = v.battery.pct ?? s.batteryPct;
         if (s.batteryMv != null) v.batteryMv = s.batteryMv;
       case ValkorInfo i:
         v.info = i;

@@ -445,6 +445,7 @@ class AppStore extends ChangeNotifier {
   Future<void> deleteTraining(TrainingSession t) async {
     await _commit(() => trainings.removeWhere((e) => e.id == t.id));
     if (t.trackRef != null) await FileStore.deleteIfUnreferenced(t.trackRef!);
+    if (t.diagRef != null) await FileStore.deleteIfUnreferenced(t.diagRef!);
   }
 
   Iterable<TrainingSession> get doneTrainings => trainings.where((t) => t.done);

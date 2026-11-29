@@ -8,6 +8,7 @@ import '../files/file_store.dart';
 import '../models.dart';
 import '../storage/safe_prefs.dart';
 import '../store.dart';
+import '../diagnostics/walk_diagnostics.dart';
 import 'track.dart';
 
 /// Szkic trwającego treningu GPS, zapisywany co kilkanaście sekund.
@@ -102,7 +103,7 @@ class GpsDraft {
       );
 
   /// Trening z danych szkicu.
-  TrainingSession toTraining({String? trackRef}) {
+  TrainingSession toTraining({String? trackRef, String? diagRef}) {
     final t = track;
     final splits = t.splits().where((s) => s.meters >= 1000 && s.seconds >= 3600 / Track.maxPlausibleKmh).toList();
     final best = splits.isEmpty ? null : splits.map((s) => s.seconds).reduce(min);
@@ -115,6 +116,7 @@ class GpsDraft {
       rpe: rpe,
       notes: notes,
       trackRef: trackRef,
+      diagRef: diagRef,
       movingSec: seconds.round(),
       maxSpeedKmh: useGps ? double.parse(t.maxSpeedKmh().toStringAsFixed(1)) : null,
       bestKmSec: useGps ? best?.round() : null,
@@ -208,7 +210,19 @@ class GpsDrafts {
       ref = await FileStore.saveText(d.track.encode(), name: d.trackName);
     }
     await debugAfterStep?.call('track');
-    final t = d.toTraining(trackRef: ref);
+    // 0.27.4: diagnostyka spaceru z trackerem zapisywana automatycznie.
+    // Błąd zapisu diagnostyki nigdy nie blokuje zapisu treningu.
+    String? diag;
+    if (ref != null && d.track.hasDog && FileStore.hasFiles) {
+      try {
+        final text = WalkDiagnostics.build(
+            track: d.track, startedAt: d.startedAt, endedAt: d.savedAt, movingSec: d.seconds);
+        diag = await FileStore.saveText(text, name: 'diag_${d.sessionId}.csv');
+      } catch (e) {
+        debugPrint('Valkor: walk diagnostics not saved: $e');
+      }
+    }
+    final t = d.toTraining(trackRef: ref, diagRef: diag);
     await AppStore.instance.upsertTrainingFor(d.dogId, t);
     await debugAfterStep?.call('history');
     if (FileStore.hasFiles) {
