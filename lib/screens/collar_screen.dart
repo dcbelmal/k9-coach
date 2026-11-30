@@ -49,6 +49,10 @@ String collarStatusText(CollarLink c) {
         if (f != null && c.status() != DogLink.live) tr('ostatnia znana pozycja {0}', [collarAge(f.fixAt)]),
         if (c.dog?.battery != null) collarBattery(c.dog!.battery),
       ];
+      // 0.27.5: samo połączenie Bluetooth to nie sprawny tracker – brak usługi Valkor mimo firmware Valkor.
+      if (c.valkorService == ValkorService.missing) {
+        return '${tr('Bluetooth połączony')} · ${tr('brak usługi Valkor – tracker niezgodny')} · ${parts.join(' · ')}';
+      }
       return '${tr('Połączona')} · ${parts.join(' · ')}';
   }
 }

@@ -514,4 +514,13 @@ const strings = <String, String>{
   'Nie udało się zapisać pliku.': 'Could not save the file.',
   'Zapisano: {0}': 'Saved: {0}',
   'Maks. prędkość liczona z trasy (odcinek ≥ 3 s). Chwilowa prędkość z GPS obroży: {0} km/h.': 'Max speed from the route (≥ 3 s stretch). Instantaneous collar GPS speed: {0} km/h.',
+  // 0.27.5
+  'brak usługi Valkor, a firmware to Valkor Track': 'Valkor service missing although the firmware is Valkor Track',
+  'błąd subskrypcji Valkor: {0}': 'Valkor subscription error: {0}',
+  'brak po odświeżeniu usług': 'missing after refreshing services',
+  'Odświeżenie usług: {0}': 'Service refresh: {0}',
+  'brak usługi Valkor mimo firmware Valkor – tracker niezgodny': 'no Valkor service despite Valkor firmware – incompatible tracker',
+  'kanał Valkor nie działa w {0} kolejnych połączeniach – wstrzymano ponowne łączenie': 'Valkor channel failed in {0} connections in a row – reconnecting paused',
+  'Bluetooth połączony': 'Bluetooth connected',
+  'brak usługi Valkor – tracker niezgodny': 'no Valkor service – incompatible tracker',
 };
