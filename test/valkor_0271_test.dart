@@ -294,7 +294,8 @@ void main() {
       }
       expect(c.status(now: at(12.6)), DogLink.gnssLost);
       final g = c.indicators(now: at(12.6)).firstWhere((i) => i.name == 'GNSS trackera');
-      expect(g.level, IndicatorLevel.warn);
+      // 0.27.6 (specyfikacja, sekcja 6): brak fixu potwierdzony przez tracker = czerwony.
+      expect(g.level, IndicatorLevel.bad);
       final b = c.indicators(now: at(12.6)).first;
       expect(b.level, IndicatorLevel.ok); // Bluetooth działa
     });

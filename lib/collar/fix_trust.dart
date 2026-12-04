@@ -95,7 +95,10 @@ class FixTrust {
   }
 
   /// Ocenia pomiar. [hdop] / [sats] – gdy urządzenie je podaje.
-  TrustEvent add(LatLng ll, DateTime at, {double? accuracyM, double? hdop, int? sats, double? speedMs}) {
+  /// [continuous] (0.27.6) – tracker potwierdził ciągły fix przez przerwę
+  /// w danych (np. rozłączenie Bluetooth): przerwa nie wymusza stabilizacji,
+  /// sprawdzamy tylko fizyczną możliwość przesunięcia.
+  TrustEvent add(LatLng ll, DateTime at, {double? accuracyM, double? hdop, int? sats, double? speedMs, bool continuous = false}) {
     final wasStable = stable;
     final acc = (accuracyM == null || accuracyM <= 0) ? 10.0 : accuracyM;
     TrustEvent ev;
@@ -111,7 +114,7 @@ class FixTrust {
     } else {
       final pl = _lastLl, pa = _lastAt;
       final dt = pa == null ? null : at.difference(pa).inMilliseconds / 1000;
-      if (pl == null || dt == null || dt > maxGapSec || dt < 0) {
+      if (pl == null || dt == null || (dt > maxGapSec && !continuous) || dt < 0) {
         ev = TrustEvent.start;
         reason = pl == null ? (reason == '' ? tr('pierwsze pomiary') : reason) : tr('przerwa w pomiarach ({0} s)', [dt!.round()]);
       } else {
