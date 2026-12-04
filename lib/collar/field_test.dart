@@ -7,7 +7,6 @@ import 'package:latlong2/latlong.dart';
 
 import '../app_version.dart';
 import '../l10n/l10n.dart';
-import 'app_state.dart';
 import 'collar_link.dart';
 import 'distance_view.dart';
 import '../gps/dog_stats.dart' show maxSegmentSpeedMs;

@@ -2218,7 +2218,7 @@ class CollarLink extends ChangeNotifier {
       final linkUp = state == CollarState.connected &&
           (v == null || !direct || valkorDelivering(t) || (f != null && !f.historical && f.ageSec(t) <= valkorLimits.channelSilentSec));
       if (!linkUp) {
-        final age = f == null ? null : f.ageSec(t).round();
+        final age = f?.ageSec(t).round();
         return ConnIndicator(name, IndicatorLevel.na,
             age == null ? tr('stan nieznany – brak łączności z trackerem') : tr('stan nieznany – brak łączności; ostatni fix {0} s temu', [age]));
       }

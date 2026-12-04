@@ -130,8 +130,9 @@ class BatteryTrack {
   double? get extrapolatedHoursLeft {
     final a = first, b = last, d = dropPctPerHour, p = pct;
     if (a == null || b == null || d == null || p == null || d <= 0) return null;
-    if (b.at.difference(a.at) < minEstimateDuration || d * b.at.difference(a.at).inSeconds / 3600 < minEstimateDropPct)
+    if (b.at.difference(a.at) < minEstimateDuration || d * b.at.difference(a.at).inSeconds / 3600 < minEstimateDropPct) {
       return null;
+    }
     return p / d;
   }
 
