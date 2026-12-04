@@ -292,4 +292,31 @@ void main() {
     expect(gs[1].report().percent, greaterThan(95));
     expect(gs[0].report().holes, 0);
   });
+
+  test('CSV: duplikaty historii w podsumowaniu testu = w sesji; oczekiwanie na pierwszą pozycję osobno; UTC', () {
+    final ft = FieldTests.instance.start(FieldTestKind.reconnect, now: at(0), link: c);
+    for (var s = 30; s <= 60; s++) {
+      c.handleValkor(position(north(0), at(s)), now: at(s + 0.02));
+    }
+    v.onHistoryRequested(at(61));
+    hs(ack(ValkorCmd.syncHistory, 20), 61.05);
+    for (var i = 0; i < 10; i++) {
+      hist(north(0), -100 + 2 * i, 61.1 + i * 0.01);
+    }
+    for (var i = 0; i < 10; i++) {
+      hist(north(0), -100 + 2 * i, 62.1 + i * 0.01); // ponownie wysłane, niepotwierdzone
+    }
+    final sum = ft.summary(c, now: at(63));
+    expect(v.historyDuplicates, 10);
+    expect(sum.historyDuplicates, v.historyDuplicates);
+    expect(sum.historical, 20);
+    expect(sum.initialWaitSec, closeTo(30, 0.1));
+    expect(sum.maxGapSec, lessThan(3), reason: 'oczekiwanie na pierwszą pozycję nie jest przerwą transmisji');
+    final csv = ft.csv(c, now: at(63));
+    expect(csv, startsWith('csv;schemat;2'));
+    expect(csv, contains('podsumowanie_testu;historia_duplikaty;10'));
+    expect(csv, contains('podsumowanie_testu;oczekiwanie_na_pierwsza_pozycje_s;30.'));
+    final row = csv.split('\n').firstWhere((l) => l.contains(';ok;') || l.contains(';postoj;'));
+    expect(row.split(';').first, endsWith('Z'));
+  });
 }

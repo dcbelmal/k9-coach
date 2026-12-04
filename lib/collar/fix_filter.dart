@@ -606,7 +606,8 @@ class FixLogEntry {
 
   String toCsv() {
     String n(num? v, [int digits = 1]) => v == null ? '' : (v is int ? '$v' : v.toStringAsFixed(digits));
-    String d(DateTime? t) => t?.toIso8601String() ?? '';
+    // 0.27.6 (schemat CSV 2): czasy w UTC – jednoznacznie przy porównaniu z firmware.
+    String d(DateTime? t) => t?.toUtc().toIso8601String() ?? '';
     return [
       d(receivedAt),
       d(fixAt),

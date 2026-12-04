@@ -1984,7 +1984,9 @@ class CollarLink extends ChangeNotifier {
       distanceM: h == null ? null : const Distance(roundResult: false)(h.ll, LatLng(p.lat, p.lng)),
       reply: reply,
       verdict: f == null ? v.reject!.name : (f.moved ? 'ok' : 'postoj'),
-      historical: f?.historical ?? false,
+      // 0.27.6: odrzucony wpis historii też jest historyczny (do 0.27.5 false –
+      // stąd „0 duplikatów” w podsumowaniu testu przy 74 w sesji).
+      historical: f?.historical ?? (src == FixSource.valkorHistory),
       trusted: f?.trusted,
       clockOffsetSec: diag.clockOffsetSec,
       noDistanceReason: f == null || dd?.matchedM != null ? null : DogDistance.whyNot(f, HandlerTrack.instance, now: t),
