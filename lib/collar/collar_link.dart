@@ -137,7 +137,7 @@ class CollarNode {
     if (a == null || b == null) return null;
     final dt = b.fixAt.difference(a.fixAt).inMilliseconds / 1000;
     if (dt <= 0 || dt > 120) return null;
-    return const Distance()(a.ll, b.ll) / dt;
+    return const Distance(roundResult: false)(a.ll, b.ll) / dt;
   }
 
   /// Kierunek ruchu (stopnie od północy) z dwóch ostatnich pomiarów z ruchem.
@@ -145,8 +145,8 @@ class CollarNode {
     final a = prevMoved, b = lastMoved;
     if (a == null || b == null) return null;
     if (b.fixAt.difference(a.fixAt).inSeconds > 120) return null;
-    if (const Distance()(a.ll, b.ll) < 5) return null;
-    return (const Distance().bearing(a.ll, b.ll) + 360) % 360;
+    if (const Distance(roundResult: false)(a.ll, b.ll) < 5) return null;
+    return (const Distance(roundResult: false).bearing(a.ll, b.ll) + 360) % 360;
   }
 
   String get name => (longName?.isNotEmpty ?? false) ? longName! : (shortName ?? meshNodeId(num));
@@ -1865,7 +1865,8 @@ class CollarLink extends ChangeNotifier {
         historical: true,
         rawFixAt: at,
         source: FixSource.valkorHistory,
-        fixId: p.fixId);
+        fixId: p.fixId,
+        trackerStill: p.stationary);
     _log(e, t, FixVerdict.ok(f), false, n, source: FixSource.valkorHistory);
     diag.historical++;
     diag.accepted++;
@@ -1930,7 +1931,7 @@ class CollarLink extends ChangeNotifier {
       snr: e.rssi == null || e.rssi == 0 ? null : e.snr,
       bleRssi: diag.bleRssi,
       phoneAccuracyM: h?.accuracyM,
-      distanceM: h == null ? null : const Distance()(h.ll, LatLng(p.lat, p.lng)),
+      distanceM: h == null ? null : const Distance(roundResult: false)(h.ll, LatLng(p.lat, p.lng)),
       reply: reply,
       verdict: f == null ? v.reject!.name : (f.moved ? 'ok' : 'postoj'),
       historical: f?.historical ?? false,

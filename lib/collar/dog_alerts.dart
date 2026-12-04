@@ -198,8 +198,8 @@ class AlertEngine {
       }
 
       if (settings.zones.isNotEmpty) {
-        final inside = settings.zones.any((z) => const Distance()(z.ll, f.ll) <= z.radiusM + acc);
-        final deepInside = settings.zones.any((z) => const Distance()(z.ll, f.ll) <= z.radiusM * 0.9);
+        final inside = settings.zones.any((z) => const Distance(roundResult: false)(z.ll, f.ll) <= z.radiusM + acc);
+        final deepInside = settings.zones.any((z) => const Distance(roundResult: false)(z.ll, f.ll) <= z.radiusM * 0.9);
         if (!inside) {
           _zoneOut++;
           if (_zoneOut >= confirmFixes && _armed[AlertKind.zone]!) {

@@ -6,7 +6,7 @@ import '../l10n/l10n.dart';
 import 'fix_filter.dart';
 import 'pos_filter.dart';
 
-const _d = Distance();
+const _d = Distance(roundResult: false);
 
 /// Pozycja telefonu (przewodnika) z czasem pomiaru i dokładnością, surowa
 /// i – gdy jest – po filtrze ([filtered], [filteredAccM]).

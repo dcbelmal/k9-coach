@@ -167,7 +167,7 @@ class GnssQuality {
     final c = LatLng(lat / _still.length, lng / _still.length);
     var ss = 0.0;
     for (final p in _still) {
-      final d = const Distance()(c, p);
+      final d = const Distance(roundResult: false)(c, p);
       ss += d * d;
     }
     return math.sqrt(ss / _still.length);
@@ -210,7 +210,7 @@ class GnssQuality {
       {double? accuracyM, double? hdop, int? sats, double? speedMs, ValkorFixDetail? detail, bool accFromHdop = true}) {
     final prev = _last, prevAt = _lastAt;
     final gap = prevAt == null ? null : at.difference(prevAt).inMilliseconds / 1000;
-    final jump = prev == null ? null : const Distance()(prev, ll);
+    final jump = prev == null ? null : const Distance(roundResult: false)(prev, ll);
     String? change;
 
     // Odzyskanie sygnału: pierwszy pomiar po przerwie (albo w ogóle).

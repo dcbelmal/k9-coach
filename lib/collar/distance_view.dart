@@ -231,7 +231,7 @@ class DistanceView {
                   ? tr('pozycja telefonu nieaktualna ({0} s)', [phoneAge.round()])
                   : tr('telefon: {0}', [PhoneLocation.instance.trust.why ?? '']));
     }
-    final m = const Distance()(me.best, dogLl);
+    final m = const Distance(roundResult: false)(me.best, dogLl);
     final phoneAcc = me.filteredAccM ?? me.accuracyM ?? DogDistance.unknownPhoneAccM;
     final dogAcc = node?.displayAccM ?? DogDistance.unknownDogAccM;
     return DistanceView(DistanceState.lastKnown,

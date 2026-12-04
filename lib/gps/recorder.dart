@@ -355,7 +355,7 @@ class TrackRecorder extends ChangeNotifier {
     final t = seconds;
     if (seg.isNotEmpty) {
       final prev = seg.last;
-      final d = const Distance()(prev.ll, LatLng(p.latitude, p.longitude));
+      final d = const Distance(roundResult: false)(prev.ll, LatLng(p.latitude, p.longitude));
       final dt = t - prev.t;
       if (dt <= 0 && d > 10) return; // dwa odczyty w tej samej chwili daleko od siebie – błąd
       if (dt > 0 && d / dt > 16) return; // skok GPS (>57 km/h)
@@ -404,7 +404,8 @@ class TrackRecorder extends ChangeNotifier {
         source: f.source,
         trusted: f.trusted,
         weak: f.weak,
-        correction: f.correction));
+        correction: f.correction,
+        trackerStill: f.trackerStill));
     notifyListeners();
   }
 

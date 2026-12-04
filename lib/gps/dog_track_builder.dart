@@ -21,7 +21,7 @@ import 'package:latlong2/latlong.dart';
 import '../collar/fix_filter.dart' show FixFilter, FixSource;
 import 'track.dart';
 
-const _dist = Distance();
+const _dist = Distance(roundResult: false);
 
 /// Jeden pomiar psa w treningu.
 class DogSample {
@@ -44,13 +44,18 @@ class DogSample {
 
   /// Korekta pozycji GNSS: nowy odcinek, bez łączenia ze starym punktem.
   final bool correction;
+
+  /// 0.27.6: flaga postoju z trackera (Valkor: prędkość < 0,3 m/s w 3 kolejnych
+  /// pomiarach w promieniu 8 m od jego kotwicy); null = brak (Meshtastic).
+  final bool? trackerStill;
   const DogSample(this.at, this.t, this.span, this.lat, this.lng,
       {this.speedMs,
       this.accuracyM,
       this.source = FixSource.valkor,
       this.trusted = true,
       this.weak = false,
-      this.correction = false});
+      this.correction = false,
+      this.trackerStill});
   LatLng get ll => LatLng(lat, lng);
 }
 
@@ -82,6 +87,16 @@ class DogTrackBuilder {
   /// np. tracker leżący 2 h w samochodzie – w 0.27.3 dawało to ~90 m).
   int stillRejected = 0;
 
+  /// 0.27.6: przesunięcia po przerwie w pomiarach (odzyskanie GNSS / Bluetooth).
+  /// Dystans przez przerwę nie jest liczony; podejrzane = przesunięcie większe
+  /// niż 2 × promień dryfu, a odbiornik po obu stronach przerwy nie podawał ruchu.
+  int gapShifts = 0, gapShiftsSuspicious = 0;
+  double gapShiftMaxM = 0;
+
+  /// Przesunięcia w postoju odrzucone, bo prędkość z odbiornika (Doppler) nie
+  /// tłumaczy tempa oddalania (np. dochodzenie pozycji po restarcie GNSS).
+  int stillDopplerRejected = 0;
+
   /// Postój: tyle kolejnych pomiarów w miejscu włącza tryb postoju.
   static const stillAfter = 10;
 
@@ -89,13 +104,22 @@ class DogTrackBuilder {
   /// pomiarach (albo odbiornik musi podać wyraźny ruch).
   static const stillConfirm = 3;
 
-  /// To samo przy słabej jakości GNSS (prędkość z odbiornika niewiarygodna).
+  /// Powolny ruch po postoju (bez prędkości ≥ 1 m/s z odbiornika): tyle
+  /// kolejnych pomiarów poza promieniem dryfu (przy słabej jakości – 2 ×).
   static const stillConfirmWeak = 5;
+
+  /// Powolny ruch, gdy odbiornik podaje < 0,3 m/s (próg postoju trackera):
+  /// wymagane dłuższe okno i wyraźny, prosty kierunek oddalania.
+  static const slowWindowSec = 20.0;
+
+  /// Prędkość (m/s), od której odbiornik „widzi” ruch – jak próg postoju w firmware.
+  static const dopplerMoving = 0.3;
 
   // Stan przyrostowy (ostatni pomiar i ostatni punkt trasy).
   DogSample? _prev;
   DogSample? _anchor;
   DogSample? _jumpCand; // pomiar po niemożliwym skoku – czeka na potwierdzenie
+  DogSample? _lastTrusted; // ostatni wiarygodny pomiar (także przed przerwą)
   bool _break = true;
   int _still = 0; // kolejne pomiary w miejscu
   final List<DogSample> _moveCand = []; // przesunięcie w postoju – czeka na potwierdzenie
@@ -112,7 +136,11 @@ class DogTrackBuilder {
     rebuilds = 0;
     corrections = 0;
     stillRejected = 0;
+    stillDopplerRejected = 0;
+    gapShifts = gapShiftsSuspicious = 0;
+    gapShiftMaxM = 0;
     _prev = null;
+    _lastTrusted = null;
     _anchor = null;
     _jumpCand = null;
     _break = true;
@@ -148,7 +176,11 @@ class DogTrackBuilder {
     jumps = 0;
     corrections = 0;
     stillRejected = 0;
+    stillDopplerRejected = 0;
+    gapShifts = gapShiftsSuspicious = 0;
+    gapShiftMaxM = 0;
     _prev = null;
+    _lastTrusted = null;
     _anchor = null;
     _jumpCand = null;
     _break = true;
@@ -176,9 +208,12 @@ class DogTrackBuilder {
     final p = _prev;
     final gap = p != null && s.at.difference(p.at).inMilliseconds / 1000 > gapSec;
     if (_break || p == null || gap || p.span != s.span) {
+      _noteGapShift(s);
       _newSegment(s, t);
+      _lastTrusted = s;
       return;
     }
+    _lastTrusted = s;
     _prev = s;
     final a = _anchor!;
     final d = _dist(a.ll, s.ll);
@@ -206,10 +241,26 @@ class DogTrackBuilder {
 
   static bool _impossible(double d, double dt) => (dt > 0 && d / dt > FixFilter.maxSpeedMs) || (dt <= 0 && d > 20);
 
+  /// Przesunięcie przez przerwę w pomiarach – tylko diagnostyka (bez dystansu).
+  void _noteGapShift(DogSample s) {
+    final q = _lastTrusted;
+    if (q == null || q.span != s.span) return;
+    final d = _dist(q.ll, s.ll);
+    gapShifts++;
+    if (d > gapShiftMaxM) gapShiftMaxM = d;
+    final r = math.max(FixFilter.minMoveM, math.max(q.accuracyM ?? 8, s.accuracyM ?? 8));
+    bool slow(DogSample x) => !x.weak && x.speedMs != null && x.speedMs! < dopplerMoving;
+    if (d > 2 * r && slow(q) && slow(s)) gapShiftsSuspicious++;
+  }
+
   void _newSegment(DogSample s, double t) {
     if (segments.isEmpty || segments.last.isNotEmpty) segments.add([]);
     _break = false;
-    _still = 0;
+    // 0.27.6: przerwa w danych nie jest dowodem ruchu – postój trwa dalej
+    // (H4: ~38 m po restarcie GNSS, gdy pozycja „dochodziła” do miejsca postoju).
+    // Rzeczywisty ruch po przerwie potwierdza prędkość odbiornika albo seria pomiarów.
+    final wasStill = still;
+    _still = wasStill ? stillAfter : 0;
     _moveCand.clear();
     _jumpCand = null;
     _prev = s;
@@ -221,8 +272,10 @@ class DogTrackBuilder {
     final a = _anchor!;
     final d = _dist(a.ll, s.ll);
     // Dryf GPS w miejscu (postój): pomiar świeży, ale bez punktu i dystansu.
-    if (FixFilter.isDrift(d, s.accuracyM, s.speedMs, weak: s.weak)) {
+    if (_isDrift(s, d)) {
       _still++;
+      // Tracker sam potwierdza postój (3 pomiary < 0,3 m/s w promieniu 8 m).
+      if (s.trackerStill == true && _still < stillAfter) _still = stillAfter;
       _moveCand.clear();
       return;
     }
@@ -246,31 +299,77 @@ class DogTrackBuilder {
     _anchor = s;
   }
 
-  /// Postój: pojedyncze „przesunięcie” to zwykle wędrówka pozycji GNSS
-  /// (odbicia sygnału, słabe niebo), a prędkość z odbiornika (Doppler) zostaje
-  /// wtedy bliska zera. Ruch jest przyjęty, gdy:
-  ///  * przy dobrej jakości: [stillConfirm] - 1 kolejne pomiary poza promieniem
-  ///    dryfu z prędkością odbiornika ≥ 1 m/s (prędkość < 0,5 m/s = dryf);
-  ///  * przy słabej jakości (prędkość niewiarygodna): [stillConfirmWeak] kolejnych
-  ///    pomiarów coraz dalej od miejsca postoju i co najmniej 2 × promień dryfu.
+  /// Dryf: jak [FixFilter.isDrift]; dodatkowo przy słabej jakości (prędkość
+  /// z odbiornika pomijana) flaga postoju z trackera poszerza promień dryfu ×2.
+  bool _isDrift(DogSample s, double d) {
+    if (FixFilter.isDrift(d, s.accuracyM, s.speedMs, weak: s.weak)) return true;
+    if (s.trackerStill == true && (s.weak || s.speedMs == null)) {
+      final r = math.max(FixFilter.minMoveM, s.accuracyM ?? 8) * (s.weak ? 2 : 1);
+      return d < 2 * r;
+    }
+    return false;
+  }
+
+  /// Wyjście z postoju (0.27.6). Pojedyncze „przesunięcie” to zwykle wędrówka
+  /// pozycji GNSS (odbicia, słabe niebo). Kandydaci to kolejne pomiary poza
+  /// promieniem dryfu (pomiar w promieniu czyści listę). Ruch jest przyjęty,
+  /// gdy:
+  ///  * szybki: [stillConfirm] - 1 ostatnich kandydatów z prędkością odbiornika
+  ///    ≥ 1 m/s przy dobrej jakości;
+  ///  * powolny: co najmniej [stillConfirmWeak] kandydatów (słaba jakość: 2 ×)
+  ///    w ≥ 4 s, odległość od miejsca postoju ≥ 2 × promień dryfu, oddalanie
+  ///    ≥ 0,15 m/s i w miarę prostą drogą (wędrówka pozycji krąży w miejscu);
+  ///  * gdy odbiornik podaje < 0,3 m/s (jak próg postoju trackera) – dodatkowo
+  ///    okno ≥ [slowWindowSec] s i tempo oddalania zgodne z tą prędkością
+  ///    (pozycja „dochodząca” po restarcie GNSS ma prędkość ~0, a przesuwa się
+  ///    o kilka dm/s);
+  ///  * flaga postoju trackera w większości kandydatów i oddalenie < 8 m
+  ///    (promień postoju w firmware) – to nadal postój.
+  /// Do 0.27.5 prędkość < 0,5 m/s odrzucała każdy kandydat – powolny ruch po
+  /// postoju (wolne tropienie) nie był liczony wcale. Po potwierdzeniu wszystkie
+  /// punkty kandydatów trafiają do trasy, więc dystans powolnego ruchu nie ginie.
   /// To NIE dotyczy braku danych: przerwa w pomiarach kończy odcinek
-  /// (patrz [gapSec]) i nie jest liczona jako postój.
+  /// (patrz [gapSec]).
   bool _confirmMove(DogSample s, double d) {
-    final v = s.weak ? null : s.speedMs;
-    if (v != null && v < 0.5) {
-      _reject();
-      return false;
-    }
-    final last = _moveCand.isEmpty ? null : _moveCand.last;
-    if (last != null && d <= _dist(_anchor!.ll, last.ll)) {
-      _reject(); // nie oddala się od miejsca postoju – dryf
-    }
     _moveCand.add(s);
-    if (_moveCand.length > 30) _moveCand.removeAt(0);
-    final fast = _moveCand.every((c) => !c.weak && (c.speedMs ?? 0) >= 1.0);
-    if (fast) return _moveCand.length >= stillConfirm - 1;
+    if (_moveCand.length > 120) _moveCand.removeAt(0);
+    final n = _moveCand.length;
+    const fastN = stillConfirm - 1;
+    if (n >= fastN && _moveCand.sublist(n - fastN).every((c) => !c.weak && (c.speedMs ?? 0) >= 1.0)) return true;
+
+    final first = _moveCand.first;
+    final span = s.at.difference(first.at).inMilliseconds / 1000;
+    final weakAny = _moveCand.any((c) => c.weak);
+    if (n < (weakAny ? 2 * stillConfirmWeak : stillConfirmWeak) || span < 4) return false;
     final r = math.max(FixFilter.minMoveM, s.accuracyM ?? 8) * (s.weak ? 2 : 1);
-    return _moveCand.length >= stillConfirmWeak && d >= 2 * r;
+    if (d < 2 * r) return false;
+    final a = _anchor!.ll;
+    final progress = d - _dist(a, first.ll);
+    if (progress < math.max(FixFilter.minMoveM, 0.15 * span)) return false;
+    var path = 0.0;
+    for (var i = 1; i < n; i++) {
+      path += _dist(_moveCand[i - 1].ll, _moveCand[i].ll);
+    }
+    final straight = path <= 0 ? 1.0 : _dist(first.ll, s.ll) / path;
+    if (straight < 0.5) return false;
+    final flagged = _moveCand.where((c) => c.trackerStill == true).length;
+    if (flagged * 2 > n && progress < 8) return false;
+    final speeds = [for (final c in _moveCand) if (!c.weak && c.speedMs != null) c.speedMs!]..sort();
+    if (speeds.length * 2 >= n) {
+      final med = speeds[speeds.length ~/ 2];
+      if (med < dopplerMoving) {
+        if (span < slowWindowSec || straight < 0.6) return false;
+        final rate = progress / span;
+        // Prawdziwy powolny ruch: odbiornik mierzy prędkość zbliżoną do tempa oddalania.
+        if (rate > 1.5 * med + 0.1) {
+          // Pozycja przesuwa się szybciej, niż odbiornik mierzy ruch – dryf.
+          stillDopplerRejected++;
+          _reject();
+          return false;
+        }
+      }
+    }
+    return true;
   }
 
   void _reject() {

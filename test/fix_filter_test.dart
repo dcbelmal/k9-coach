@@ -75,8 +75,9 @@ void main() {
       final v = f.check(pos(2, time: 10), at(11));
       expect(v.accepted, isTrue);
       expect(v.fix!.moved, isFalse);
-      // Mały ruch, ale tracker podaje prędkość – to ruch.
-      expect(f.check(pos(2.5, time: 20, speed: 2), at(21)).fix!.moved, isTrue);
+      // Mały ruch (≥ 3 m), ale tracker podaje prędkość – to ruch. (Do 0.27.5 test używał
+      // 2,5 m i przechodził tylko dzięki zaokrągleniu odległości do pełnych metrów: 2,5 → 3.)
+      expect(f.check(pos(3.0, time: 20, speed: 2), at(21)).fix!.moved, isTrue);
       // Kilkanaście metrów – ruch.
       expect(f.check(pos(20, time: 30), at(31)).fix!.moved, isTrue);
     });

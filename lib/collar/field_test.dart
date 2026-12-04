@@ -179,7 +179,7 @@ double? _meanOf(Iterable<double> xs) => xs.isEmpty ? null : xs.reduce((a, b) => 
 /// Droga bez dryfu: odcinek liczy się dopiero, gdy punkt odsunie się od
 /// ostatniego zaliczonego o więcej niż jego niepewność (co najmniej 3 m).
 double _pathM(Iterable<(LatLng, double?)> pts) {
-  const dist = Distance();
+  const dist = Distance(roundResult: false);
   LatLng? anchor;
   var sum = 0.0;
   for (final (ll, acc) in pts) {
@@ -578,6 +578,10 @@ class FieldTest {
       'trening;max_predkosc_odcinek_3s_m_s;${n(maxSegmentSpeedMs(TrackRecorder.instance.dogSegments), 2)}',
       'trening;postoj_odrzucone_przesuniecia;${TrackRecorder.instance.dogTrack.stillRejected}',
       'trening;niemozliwe_skoki;${TrackRecorder.instance.dogTrack.jumps}',
+      'trening;postoj_odrzucone_doppler;${TrackRecorder.instance.dogTrack.stillDopplerRejected}',
+      'trening;przesuniecia_po_przerwie;${TrackRecorder.instance.dogTrack.gapShifts}',
+      'trening;przesuniecia_po_przerwie_podejrzane;${TrackRecorder.instance.dogTrack.gapShiftsSuspicious}',
+      'trening;przesuniecie_po_przerwie_max_m;${TrackRecorder.instance.dogTrack.gapShiftMaxM.toStringAsFixed(1)}',
       'trening;przebudowy_po_historii;${TrackRecorder.instance.dogTrack.rebuilds}',
       'dynamiczny;srednia_predkosc_w_ruchu_m_s;${n(dy.meanMovingSpeedMs, 2)}',
       'dynamiczny;max_odleglosc_od_telefonu_m;${n(dy.maxFromPhoneM)}',

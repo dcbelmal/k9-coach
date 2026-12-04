@@ -115,7 +115,7 @@ class FixTrust {
         ev = TrustEvent.start;
         reason = pl == null ? (reason == '' ? tr('pierwsze pomiary') : reason) : tr('przerwa w pomiarach ({0} s)', [dt!.round()]);
       } else {
-        final d = const Distance()(pl, ll);
+        final d = const Distance(roundResult: false)(pl, ll);
         // Ile mogło się przesunąć: ruch (najwyżej fizycznie możliwy) + błąd obu pomiarów.
         final v = math.min(maxSpeedMs, math.max(speedMs ?? maxSpeedMs, 0) + 2);
         final allowed = v * math.max(dt, 1) + 2 * math.max(math.max(acc, _lastAcc), 5);
