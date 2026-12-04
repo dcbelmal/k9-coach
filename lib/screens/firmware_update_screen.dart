@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'package:material_ui/material_ui.dart';
 
 import '../collar/collar_link.dart';
@@ -27,6 +28,7 @@ class _FirmwareUpdateScreenState extends State<FirmwareUpdateScreen> {
   String? fileName, fileError;
   bool loading = false, accepted = false;
   Timer? _tick;
+  String? crash;
 
   @override
   void initState() {
@@ -35,6 +37,9 @@ class _FirmwareUpdateScreenState extends State<FirmwareUpdateScreen> {
     c.addListener(_changed);
     // Bateria i historia zmieniają się bez zdarzeń w tym ekranie.
     _tick = Timer.periodic(const Duration(seconds: 3), (_) => _changed());
+    FirmwareUpdater.lastCrash().then((t) {
+      if (mounted && t != null) setState(() => crash = t);
+    });
   }
 
   @override
@@ -131,6 +136,7 @@ class _FirmwareUpdateScreenState extends State<FirmwareUpdateScreen> {
         body: ListView(
           padding: EdgeInsets.fromLTRB(16, 0, 16, 32 + MediaQuery.viewPaddingOf(context).bottom),
           children: [
+            if (crash != null) ...[_crashCard(), gap12],
             K9Card(
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                 Text(tr('Obroża'), style: const TextStyle(color: K9.muted, fontSize: 12.5)),
@@ -307,6 +313,40 @@ class _FirmwareUpdateScreenState extends State<FirmwareUpdateScreen> {
     );
   }
 
+  Widget _crashCard() => K9Card(
+        color: K9.cardHi,
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            const Icon(Icons.bug_report_rounded, color: K9.yellow),
+            const SizedBox(width: 8),
+            Expanded(
+                child: Text(tr('Aplikacja zamknęła się ostatnio nieoczekiwanie'),
+                    style: const TextStyle(fontWeight: FontWeight.w700))),
+          ]),
+          const SizedBox(height: 6),
+          Text(crash!.split('\n').skip(1).take(4).join('\n'),
+              style: const TextStyle(color: K9.muted, fontSize: 11.5)),
+          const SizedBox(height: 6),
+          Wrap(spacing: 8, children: [
+            FilledButton.tonal(
+              onPressed: () {
+                Clipboard.setData(ClipboardData(text: crash!));
+                ScaffoldMessenger.of(context)
+                    .showSnackBar(SnackBar(content: Text(tr('Skopiowano – wklej to w rozmowie z Claude.'))));
+              },
+              child: Text(tr('Kopiuj szczegóły')),
+            ),
+            TextButton(
+              onPressed: () async {
+                await FirmwareUpdater.clearLastCrash();
+                if (mounted) setState(() => crash = null);
+              },
+              child: Text(tr('Ukryj')),
+            ),
+          ]),
+        ]),
+      );
+
   Widget _helpCard() => K9Card(
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Text(tr('Zanim zaczniesz'), style: const TextStyle(fontWeight: FontWeight.w700)),
@@ -314,7 +354,7 @@ class _FirmwareUpdateScreenState extends State<FirmwareUpdateScreen> {
           Text(
             tr('• Pobierz historię z obroży – pozycje zapisane w obroży zginą.\n'
                 '• Najlepiej połóż obrożę na ładowarce.\n'
-                '• Telefon trzymaj blisko obroży (do 1 m) i nie blokuj go w trakcie.\n'
+                '• Telefon trzymaj blisko obroży (do 1 m). Nie blokuj ekranu i nie wychodź z aplikacji, dopóki nie zobaczysz „Gotowe”.\n'
                 '• Gdy coś pójdzie nie tak, obroża czeka w trybie aktualizacji (AdaDFU / T1KE_DFU) i można spróbować ponownie. '
                 'Gdy nie jest widoczna, naprawa jest przez USB: plik .uf2 przez przejściówkę OTG albo komputer.'),
             style: const TextStyle(color: K9.muted, fontSize: 12.5, height: 1.4),

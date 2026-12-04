@@ -175,7 +175,11 @@ class FirmwareUpdater extends ChangeNotifier {
             disableMtuRequest: true, // legacy DFU: 20-bajtowa charakterystyka danych
             keepBond: true, // parowanie z PIN-em zostaje
             numberOfRetries: 3,
-            startAsForegroundService: true, // nie przerywa się po zgaszeniu ekranu
+            // 0.28.1: bez usługi pierwszoplanowej. W 0.28.0 (true) aplikacja zamykała się
+            // zaraz po starcie (test 04.12) – znany problem Android-DFU-Library na
+            // Androidzie 14+ (startForeground). Aplikacja i tak musi być otwarta.
+            startAsForegroundService: false,
+            disableNotification: true,
           ),
           dfuEventHandler: handler,
         )
@@ -264,6 +268,24 @@ class FirmwareUpdater extends ChangeNotifier {
         await UniversalBle.stopScan();
       } catch (_) {}
     }
+  }
+
+  /// Przyczyna ostatniego nagłego zamknięcia aplikacji (zapisuje ją MainActivity.kt).
+  static Future<String?> lastCrash() async {
+    try {
+      final f = File('${(await getApplicationSupportDirectory()).path}/valkor_last_crash.txt');
+      if (!await f.exists()) return null;
+      return await f.readAsString();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<void> clearLastCrash() async {
+    try {
+      final f = File('${(await getApplicationSupportDirectory()).path}/valkor_last_crash.txt');
+      if (await f.exists()) await f.delete();
+    } catch (_) {}
   }
 
   static String _errorText(int code, String msg) {
