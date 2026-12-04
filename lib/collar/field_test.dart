@@ -430,6 +430,26 @@ class FieldTest {
     );
   }
 
+  /// 0.27.6: ostatnia przerwa w łączności i jej pokrycie historią.
+  static List<(String, String)> historyGapRows(CollarLink c) {
+    final g = c.valkor?.historyCoverage.lastClosed;
+    if (g == null) return const [];
+    final r = g.report();
+    String mmss(double s) => '${s ~/ 60} min ${(s % 60).round()} s';
+    String hm(DateTime d) {
+      final l = d.toLocal();
+      return '${l.hour}:${l.minute.toString().padLeft(2, '0')}:${l.second.toString().padLeft(2, '0')}';
+    }
+    final rr = r.recoveredRange;
+    return [
+      (tr('Ostatnia przerwa w łączności'), r.gapSec == null ? '–' : mmss(r.gapSec!)),
+      (tr('Odzyskany zakres'), rr == null ? tr('brak wpisów') : '${hm(rr.$1)}–${hm(rr.$2)} (${mmss(r.coveredSec)})'),
+      (tr('Nieodzyskane'), r.unrecoveredSec <= 0 ? '0 s' : '${mmss(r.unrecoveredSec)}${r.lostAtStartCause == 'nadpisanie' ? tr(' (początek nadpisany)') : ''}'),
+      (tr('Nadpisane wpisy'), '${g.overwritten}'),
+      (tr('Odzyskano z przerwy'), r.percent == null ? '–' : '${r.percent!.toStringAsFixed(0)}%'),
+    ];
+  }
+
   /// Wiersze panelu zależne od rodzaju testu (etykieta, wartość).
   List<(String, String)> extraRows(CollarLink c, {DateTime? now}) {
     final t = now ?? DateTime.now();
@@ -455,6 +475,7 @@ class FieldTest {
               r.trackerRssiMean == null ? tr('niedostępne') : '${n(r.trackerRssiMean, 0)} / ${n(r.trackerRssiMin, 0)} dBm'),
           (tr('Przerwy'), r.gaps.isEmpty ? '–' : r.gaps.map((g) => '${n(g.sec)} s').join(', ')),
           (tr('Historia'), r.historyState),
+          ...historyGapRows(c),
         ]);
       case FieldTestKind.dynamic:
         final d = dynamicStats(c, now: t);

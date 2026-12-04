@@ -1,6 +1,7 @@
 // Stan połączenia z trackerem z firmware Valkor Track (bezpośredni kanał GPS
 // przez Bluetooth). Tworzony, gdy po połączeniu urządzenie ma usługę Valkor;
 // bez niej aplikacja działa jak dotąd, tylko przez protokół Meshtastic.
+import 'history_coverage.dart';
 import 'battery_track.dart';
 import '../l10n/l10n.dart';
 import 'mesh_proto.dart';
@@ -131,8 +132,13 @@ class ValkorSession {
   DateTime? historyLastAt, historyDoneAt;
   int historySyncs = 0;
 
+  /// 0.27.6: przerwy w łączności i ich pokrycie historią (odzyskany
+  /// i nieodzyskany zakres, nadpisanie, procent).
+  final historyCoverage = HistoryCoverage();
+
   void noteLive(DateTime? fixTime) {
     if (fixTime == null) return;
+    historyCoverage.onLive(fixTime);
     final ms = fixTime.millisecondsSinceEpoch;
     if (liveSeen.add(ms)) {
       _liveOrder.add(ms);
@@ -221,6 +227,7 @@ class ValkorSession {
 
   void onHistorySyncPacket(ValkorHistorySync s, DateTime t) {
     if (_belongsToThisSync(s)) {
+      historyCoverage.onOverwritten(s.overwrittenSinceSync);
       historySyncIdThis = s.syncId;
       _awaitSyncId = false;
       historyExpected = s.announced;
@@ -306,6 +313,27 @@ class ValkorSession {
     final e = historyExpected;
     if (e == null || !historyExpectedExact || historySync != HistorySync.done) return null;
     return historyReceivedThisSync >= e;
+  }
+
+  /// Przerwy w łączności (ostatnie 10): czasy UTC, długość, pokrycie historią.
+  /// Kolumny: nr;poczatek_utc;koniec_utc;przerwa_s;odebrane_wpisy;powtorzone;
+  /// odzyskany_od_utc;odzyskany_do_utc;pokryte_s;nieodzyskane_s;poczatek_bez_wpisow_s;
+  /// przyczyna;luki_s;liczba_luk;koniec_bez_wpisow_s;nadpisane;procent_odzyskany
+  List<String> historyGapCsv() {
+    final gs = historyCoverage.gaps;
+    final from = gs.length > 10 ? gs.length - 10 : 0;
+    String u(DateTime? d) => d == null ? '' : d.toUtc().toIso8601String();
+    String n(double? v) => v == null ? '' : v.toStringAsFixed(1);
+    return [
+      for (var i = from; i < gs.length; i++)
+        () {
+          final r = gs[i].report();
+          final rr = r.recoveredRange;
+          return 'valkor_przerwa;${i + 1};${u(gs[i].start)};${u(gs[i].end)};${n(r.gapSec)};${gs[i].received};${gs[i].repeats};'
+              '${u(rr?.$1)};${u(rr?.$2)};${n(r.coveredSec)};${n(r.unrecoveredSec)};${n(r.lostAtStartSec)};${r.lostAtStartCause};'
+              '${n(r.holesSec)};${r.holes};${n(r.lostAtEndSec)};${gs[i].overwritten};${n(r.percent)}';
+        }(),
+    ];
   }
 
   /// Zapowiedź do wyświetlenia: „381”, „≥255” albo null.
@@ -422,6 +450,7 @@ class ValkorSession {
     trackerRssiMin = null;
     _trackerRssiSum = _trackerRssiN = 0;
     detectedThisConnectionAt = null;
+    historyCoverage.onLinkLost();
     // Pobieranie przerwane rozłączeniem – po ponownym połączeniu od nowa.
     if (historySync == HistorySync.requested || historySync == HistorySync.receiving) historySync = HistorySync.idle;
   }
@@ -500,6 +529,7 @@ class ValkorSession {
       'valkor_sesja;historia_stan;${historySync.name}',
       'valkor_sesja;historia_zapowiedziana_ostatnio;${historyExpected ?? ''}',
       'valkor_sesja;historia_zapowiedziana_zrodlo;$historyExpectedSource',
+      ...historyGapCsv(),
       'valkor_sesja;historia_id_pobrania;${historySyncIdThis ?? ''}',
       'valkor_sesja;historia_odebrana_ostatnio;$historyReceivedThisSync',
       'valkor_sesja;historia_kompletna;${historyComplete == null ? 'nieznane' : (historyComplete! ? 1 : 0)}',

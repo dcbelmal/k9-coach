@@ -235,4 +235,61 @@ void main() {
     expect(v.historyComplete, isFalse);
     expect(rangeAt(now: at(31)).historyState, 'done 1790/1800 niekompletna');
   });
+
+  test('H7 – kompletność: przerwa 115 min, odzyskane ostatnie 60 min, początek nadpisany (nie 100%)', () {
+    c.sessionStart = at(-8000);
+    // Na żywo do chwili -6900 s, potem rozłączenie na 115 min.
+    for (var s = -6960; s <= -6900; s++) {
+      c.handleValkor(position(north(0), at(s)), now: at(s + 0.02));
+    }
+    v.onDisconnected();
+    c.handleValkor(position(north(0), at(0)), now: at(0.02)); // pierwszy pomiar na żywo po połączeniu
+    v.onHistoryRequested(at(1));
+    hs(ack(ValkorCmd.syncHistory, 255), 1.05);
+    hs(historySync(6, ValkorHistorySync.sending, announced: 1800, unsent: 1800, overwrittenSinceSync: 1679), 1.06);
+    // W pamięci 1800 wpisów co 2 s: od -3600 s do -2 s.
+    for (var i = 0; i < 1800; i++) {
+      hist(north(0), -3600 + 2 * i, 2 + i * 0.01);
+    }
+    hs(historySync(6, ValkorHistorySync.complete, announced: 1800, sent: 1800, overwrittenSinceSync: 1679), 30);
+    final g = v.historyCoverage.lastClosed!;
+    final r = g.report();
+    expect(r.gapSec, closeTo(6900, 0.1));
+    expect(g.received, 1800);
+    expect(g.overwritten, 1679);
+    expect(r.coveredSec, closeTo(3600, 3));
+    expect(r.lostAtStartSec, closeTo(3300, 1));
+    expect(r.lostAtStartCause, 'nadpisanie');
+    expect(r.percent, closeTo(52.2, 0.5));
+    expect(r.holes, 0);
+    final rows = FieldTest.historyGapRows(c);
+    expect(rows.firstWhere((x) => x.$1 == 'Odzyskano z przerwy').$2, '52%');
+    expect(v.historyGapCsv().single, contains(';1679;52.2'));
+  });
+
+  test('H8 – dwie przerwy, druga w trakcie pobierania: historia trafia do właściwej przerwy, 100%', () {
+    for (var s = -2600; s <= -2590; s++) {
+      c.handleValkor(position(north(0), at(s)), now: at(s + 0.02));
+    }
+    v.onDisconnected(); // 41 min 49 s
+    c.handleValkor(position(north(0), at(-81)), now: at(-80.98));
+    v.onHistoryRequested(at(-80));
+    for (var i = 0; i < 600; i++) {
+      hist(north(0), -2590 + 2 * i, -79 + i * 0.01);
+    }
+    v.onDisconnected(); // drugie rozłączenie 52 s
+    c.handleValkor(position(north(0), at(-28)), now: at(-27.98));
+    v.onHistoryRequested(at(-27));
+    for (var i = 600; i < 1255; i++) {
+      hist(north(0), -2590 + 2 * i, -26 + i * 0.01);
+    }
+    for (var s = -80; s < -28; s += 2) {
+      hist(north(0), s, -10);
+    }
+    final gs = v.historyCoverage.gaps;
+    expect(gs, hasLength(2));
+    expect(gs[0].report().percent, greaterThan(99));
+    expect(gs[1].report().percent, greaterThan(95));
+    expect(gs[0].report().holes, 0);
+  });
 }

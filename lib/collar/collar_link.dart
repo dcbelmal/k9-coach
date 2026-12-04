@@ -28,6 +28,7 @@ import 'valkor_proto.dart';
 import 'valkor_session.dart';
 
 export 'app_state.dart';
+export 'history_coverage.dart';
 export 'dog_distance.dart';
 export 'fast_mode.dart';
 export 'link_recovery.dart' show LinkRecovery, RecoveryAction, RecoveryRecord;
@@ -1865,6 +1866,7 @@ class CollarLink extends ChangeNotifier {
   void _valkorHistorical(int node, ValkorPosition p, DateTime t) {
     final at = p.fixTime;
     final v = valkor!;
+    if (at != null) v.historyCoverage.onHistorical(at);
     final reason = historyRejectReason(p);
     final n = nodes.putIfAbsent(node, () => CollarNode(node));
     final e = MeshPositionEvent(node, valkorToMesh(p), valkor: true, valkorPacket: p);
