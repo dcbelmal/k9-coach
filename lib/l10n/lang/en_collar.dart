@@ -523,4 +523,18 @@ const strings = <String, String>{
   'kanał Valkor nie działa w {0} kolejnych połączeniach – wstrzymano ponowne łączenie': 'Valkor channel failed in {0} connections in a row – reconnecting paused',
   'Bluetooth połączony': 'Bluetooth connected',
   'brak usługi Valkor – tracker niezgodny': 'no Valkor service – incompatible tracker',
+  // 0.27.6
+  'stan nieznany – brak łączności z trackerem': 'state unknown – no link to the tracker',
+  'stan nieznany – brak łączności; ostatni fix {0} s temu': 'state unknown – no link; last fix {0} s ago',
+  'tracker szuka satelitów (brak fixu)': 'tracker searching for satellites (no fix)',
+  'brak nowego pomiaru od {0} s – stan nieznany': 'no new measurement for {0} s – state unknown',
+  'Ostatnia przerwa w łączności': 'Last link gap',
+  'Odzyskany zakres': 'Recovered range',
+  'brak wpisów': 'no entries',
+  'Nieodzyskane': 'Not recovered',
+  ' (początek nadpisany)': ' (start overwritten)',
+  'Nadpisane wpisy': 'Overwritten entries',
+  'Odzyskano z przerwy': 'Recovered of the gap',
+  'Oczekiwanie na pierwszą pozycję': 'Wait for the first position',
+  'Duplikaty historii': 'History duplicates',
 };
