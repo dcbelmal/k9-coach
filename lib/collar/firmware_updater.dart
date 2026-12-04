@@ -108,7 +108,11 @@ class FirmwareUpdater extends ChangeNotifier {
   Future<void> start({String? targetAddress}) async {
     final p = package;
     final link = CollarLink.instance;
-    final id = targetAddress ?? link.deviceId;
+    // 0.28.2: Android (BluetoothAdapter.getRemoteDevice) przyjmuje adres MAC tylko
+    // WIELKIMI literami; universal_ble podaje małe – 0.28.0/0.28.1 zamykały się
+    // z IllegalArgumentException „is not a valid Bluetooth address” (test 04.12).
+    final rawId = targetAddress ?? link.deviceId;
+    final id = rawId == null ? null : normalizeAddress(rawId);
     if (p == null || id == null || running) return;
     _reset();
     address = id;
@@ -248,6 +252,9 @@ class FirmwareUpdater extends ChangeNotifier {
       } catch (_) {}
     }
   }
+
+  /// Adres MAC w formie wymaganej przez Androida (AA:BB:CC:DD:EE:FF).
+  static String normalizeAddress(String a) => a.trim().toUpperCase();
 
   /// Szuka obroży w trybie aktualizacji (po nieudanej próbie). Zwraca adres albo null.
   Future<String?> findBootloader({Duration timeout = const Duration(seconds: 12)}) async {

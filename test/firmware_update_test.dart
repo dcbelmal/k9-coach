@@ -211,6 +211,18 @@ void main() {
       expect(u.eraseStarted, isTrue);
     });
 
+    test('adres MAC przekazany do DFU wielkimi literami (Android 17 odrzuca małe)', () async {
+      String? got;
+      u.dfuOverride = (addr, path, h) async {
+        got = addr;
+        h.onDfuCompleted!(addr);
+      };
+      await u.start(targetAddress: 'd1:35:cb:17:15:f1');
+      expect(got, 'D1:35:CB:17:15:F1');
+      expect(u.address, 'D1:35:CB:17:15:F1');
+      expect(u.stage, DfuStage.done);
+    });
+
     test('przerwana przez użytkownika', () async {
       u.dfuOverride = (addr, path, h) async => h.onDfuAborted!(addr);
       await u.start(targetAddress: 'AA:BB');
