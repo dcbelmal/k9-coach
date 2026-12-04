@@ -377,7 +377,7 @@ class FieldTest {
     final v = c.valkor;
     final hs = v == null
         ? 'brak_kanalu_valkor'
-        : '${v.historySync.name}${v.historyExpected == null ? '' : ' ${v.historyReceivedThisSync}/${v.historyExpected}'}'
+        : '${v.historySync.name}${v.historyExpectedLabel == null ? '' : ' ${v.historyReceivedThisSync}/${v.historyExpectedLabel}'}'
             '${v.historyComplete == null ? '' : (v.historyComplete! ? ' kompletna' : ' niekompletna')}';
     return RangeStats(
       currentM: fresh.isEmpty ? null : m(fresh.last),

@@ -2144,9 +2144,9 @@ class CollarLink extends ChangeNotifier {
           final base = med == null ? tr('odbiór pozycji') : tr('odbiór pozycji co ~{0} s', [s1(med)]);
           // Synchronizacja historii w tle (pozycje na żywo mają pierwszeństwo).
           if (v.historySync == HistorySync.receiving) {
-            final e = v.historyExpected;
+            final e = v.historyExpectedLabel;
             return ConnIndicator(name, IndicatorLevel.ok,
-                '$base · ${tr('pobieranie historii {0}', [e == null || e >= 255 ? '${v.historyReceivedThisSync}' : '${v.historyReceivedThisSync}/$e'])}');
+                '$base · ${tr('pobieranie historii {0}', [e == null ? '${v.historyReceivedThisSync}' : '${v.historyReceivedThisSync}/$e'])}');
           }
           return ConnIndicator(name, IndicatorLevel.ok, base);
       }

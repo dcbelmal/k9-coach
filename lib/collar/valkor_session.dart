@@ -105,10 +105,28 @@ class ValkorSession {
   /// Przyczyny odrzucenia pozycji historycznych (nazwa → liczba).
   final Map<String, int> historyRejectReasons = {};
 
-  /// Pobieranie historii: stan, ile tracker zapowiedział (Ack, 255 = 255 lub
-  /// więcej), ile przyszło w tym pobraniu, ostatni pakiet, koniec.
+  /// Pobieranie historii: stan, ile tracker zapowiedział, ile przyszło w tym
+  /// pobraniu, ostatni pakiet, koniec.
+  ///
+  /// 0.27.6: Ack na SyncHistory ma licznik 1-bajtowy (255 = „255 lub więcej”),
+  /// a tracker trzyma do 1800 pozycji. Dokładną liczbę (u16) podaje pakiet
+  /// HistorySync (protokół 1.3, pole `announced`) – gdy przyjdzie dla tego
+  /// pobrania, zastępuje wartość z Ack. [historyExpectedExact] = false, gdy
+  /// znamy tylko dolną granicę 255 z Ack.
   HistorySync historySync = HistorySync.idle;
   int? historyExpected;
+  bool historyExpectedExact = false;
+
+  /// Skąd jest [historyExpected]: 'fw' (HistorySync), 'ack' (Ack < 255),
+  /// 'ack_min' (Ack = 255, tylko dolna granica), '' (brak).
+  String historyExpectedSource = '';
+
+  /// Identyfikator pobrania w trackerze (HistorySync.syncId) dla bieżącej
+  /// prośby; null = jeszcze nie rozpoznany.
+  int? historySyncIdThis;
+  int? _syncIdBeforeRequest;
+  bool _awaitSyncId = false;
+  static const ackCountSaturated = 255;
   int historyReceivedThisSync = 0;
   DateTime? historyLastAt, historyDoneAt;
   int historySyncs = 0;
@@ -135,6 +153,11 @@ class ValkorSession {
     historyLastRequestAt = t;
     historySync = HistorySync.requested;
     historyExpected = null;
+    historyExpectedExact = false;
+    historyExpectedSource = '';
+    historySyncIdThis = null;
+    _syncIdBeforeRequest = historySyncFw?.syncId;
+    _awaitSyncId = false;
     historyReceivedThisSync = 0;
     historyLastAt = null;
     historyRetryThisSync = 0;
@@ -183,7 +206,27 @@ class ValkorSession {
     historyAckedTotal += n;
   }
 
+  /// Czy pakiet HistorySync dotyczy bieżącej prośby o historię. Tracker wysyła
+  /// go zaraz po Ack na SyncHistory (ta sama kolejka powiadomień), więc pierwszy
+  /// pakiet po Ack ma nowy syncId. Bez Ack (zgubiony) – nowy syncId inny niż
+  /// przed prośbą (0 = tracker po restarcie, jeszcze bez pobrania).
+  bool _belongsToThisSync(ValkorHistorySync s) {
+    if (historySync == HistorySync.idle || historySync == HistorySync.failed) return false;
+    if (historySyncIdThis != null) return s.syncId == historySyncIdThis;
+    if (s.syncId == 0) return false;
+    if (_awaitSyncId) return true;
+    final before = _syncIdBeforeRequest;
+    return before != null && s.syncId != before && s.state == ValkorHistorySync.sending;
+  }
+
   void onHistorySyncPacket(ValkorHistorySync s, DateTime t) {
+    if (_belongsToThisSync(s)) {
+      historySyncIdThis = s.syncId;
+      _awaitSyncId = false;
+      historyExpected = s.announced;
+      historyExpectedExact = true;
+      historyExpectedSource = 'fw';
+    }
     historySyncFw = s;
     historySyncFwAt = t;
     if (s.finished && (historySync == HistorySync.requested || historySync == HistorySync.receiving)) {
@@ -201,7 +244,13 @@ class ValkorSession {
   bool get supportsHistoryAck => ((info?.capabilities ?? 0) & ValkorCap.historyAck) != 0;
 
   void onHistoryAck(int count, DateTime t) {
-    historyExpected = count;
+    // Dokładna liczba z HistorySync tego pobrania ma pierwszeństwo przed Ack.
+    if (historyExpectedSource != 'fw') {
+      historyExpected = count;
+      historyExpectedExact = count < ackCountSaturated;
+      historyExpectedSource = count < ackCountSaturated ? 'ack' : 'ack_min';
+    }
+    if (historySyncIdThis == null) _awaitSyncId = true;
     if (count == 0) {
       historySync = HistorySync.done;
       historyDoneAt = t;
@@ -228,7 +277,7 @@ class ValkorSession {
       return last != null && historyExpected != null && t.difference(last).inSeconds >= historyGiveUpSec;
     }
     final exp = historyExpected;
-    if (exp != null && exp < 255 && historyReceivedThisSync >= exp && historyReceivedThisSync > 0) return true;
+    if (exp != null && historyExpectedExact && historyReceivedThisSync >= exp && historyReceivedThisSync > 0) return true;
     final last = historyLastAt ?? historySyncRequestedAt;
     return last != null && t.difference(last).inMilliseconds >= 3000 && (historyLastAt != null || exp != null);
   }
@@ -251,11 +300,19 @@ class ValkorSession {
     historyDoneAt = t;
   }
 
-  /// Czy pobrano tyle, ile tracker zapowiedział (null = nie wiadomo).
+  /// Czy pobrano tyle, ile tracker zapowiedział (null = nie wiadomo: brak
+  /// zapowiedzi albo tylko dolna granica 255 z Ack bez pakietu HistorySync).
   bool? get historyComplete {
     final e = historyExpected;
-    if (e == null || e >= 255 || historySync != HistorySync.done) return null;
+    if (e == null || !historyExpectedExact || historySync != HistorySync.done) return null;
     return historyReceivedThisSync >= e;
+  }
+
+  /// Zapowiedź do wyświetlenia: „381”, „≥255” albo null.
+  String? get historyExpectedLabel {
+    final e = historyExpected;
+    if (e == null) return null;
+    return historyExpectedExact ? '$e' : '≥$e';
   }
 
   /// Liczniki firmware (narastające od uruchomienia trackera) z początku
@@ -442,6 +499,8 @@ class ValkorSession {
       'valkor_sesja;historia_pobrania;$historySyncs',
       'valkor_sesja;historia_stan;${historySync.name}',
       'valkor_sesja;historia_zapowiedziana_ostatnio;${historyExpected ?? ''}',
+      'valkor_sesja;historia_zapowiedziana_zrodlo;$historyExpectedSource',
+      'valkor_sesja;historia_id_pobrania;${historySyncIdThis ?? ''}',
       'valkor_sesja;historia_odebrana_ostatnio;$historyReceivedThisSync',
       'valkor_sesja;historia_kompletna;${historyComplete == null ? 'nieznane' : (historyComplete! ? 1 : 0)}',
       'valkor_sesja;historia_odrzucona_wg_przyczyny;${historyRejectReasons.entries.map((e) => '${e.key}=${e.value}').join(',')}',
