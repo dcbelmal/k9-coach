@@ -16,6 +16,7 @@ import '../l10n/l10n.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 import 'field_test_screen.dart';
+import 'firmware_update_screen.dart';
 import 'valkor_track_screen.dart';
 
 void openCollar(BuildContext context) =>
@@ -193,6 +194,12 @@ class _CollarScreenState extends State<CollarScreen> {
                   MaterialPageRoute(builder: (_) => const ValkorTrackScreen())),
               icon: const Icon(Icons.map_rounded),
               label: Text(tr('Otwórz Valkor Track')),
+            ),
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
+              onPressed: () => openFirmwareUpdate(context),
+              icon: const Icon(Icons.system_update_rounded),
+              label: Text(tr('Aktualizuj firmware obroży')),
             ),
           ],
           if (problem != null) ...[
