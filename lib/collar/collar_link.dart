@@ -2274,6 +2274,7 @@ class CollarLink extends ChangeNotifier {
 
   @visibleForTesting
   void resetForTest({bool loaded = true}) {
+    DistanceView.nearbyLatches.clear();
     state = CollarState.off;
     deviceId = null;
     deviceName = null;
