@@ -21,6 +21,8 @@ import 'app_state.dart';
 import 'fix_trust.dart';
 import 'freshness.dart';
 import 'gnss_quality.dart';
+import 'link_cadence.dart';
+import 'tracker_setup.dart';
 import 'mesh_proto.dart';
 import 'pos_filter.dart';
 import 'tracker_config.dart';
@@ -35,6 +37,8 @@ export 'link_recovery.dart' show LinkRecovery, RecoveryAction, RecoveryRecord;
 export 'fix_filter.dart' show CollarFix, FixSource, FixReject, FixVerdict, CollarDiagnostics, FixLogEntry, Spread, BleEvent;
 export 'freshness.dart';
 export 'gnss_quality.dart';
+export 'link_cadence.dart';
+export 'tracker_setup.dart';
 export 'pos_filter.dart';
 export 'fix_trust.dart';
 export 'tracker_config.dart';
@@ -81,6 +85,19 @@ class CollarNode {
   int? battery;
   DateTime? lastHeard;
   int? rssi;
+
+  /// 0.29.0: SNR ostatniego pakietu LoRa (dB) i kiedy go odebrano. RSSI
+  /// i SNR pochodzą wyłącznie z pakietów, które przeszły przez radio LoRa –
+  /// nigdy z Bluetooth.
+  double? snr;
+  DateTime? radioAt;
+
+  /// 0.29.0: chwila, w której tracker znów odezwał się radiem po ciszy
+  /// dłuższej niż próg utraty LoRa (odzyskiwanie komunikacji).
+  DateTime? loraRecoveredAt;
+
+  /// Chwila odbioru poprzedniej przyjętej pozycji na żywo (odstęp odbioru do CSV).
+  DateTime? lastLiveRxAt;
 
   /// Ostatni przyjęty (sprawdzony) pomiar GPS. Każdy nowy pomiar – także
   /// z identycznymi współrzędnymi (postój) – odświeża go.
@@ -318,6 +335,87 @@ class CollarLink extends ChangeNotifier {
 
   /// Tryb pracy (częstotliwość próśb o pozycję).
   TrackMode mode = TrackMode.walk;
+
+  /// 0.29.0: konfiguracja trackerów wybrana na ekranie „Obroża GPS”:
+  /// jeden tracker przez Bluetooth albo dwa trackery przez LoRa. Zapamiętana.
+  /// null = jeszcze nie wybrano (wnioskujemy z przypisania – [setup]).
+  TrackerSetup? setupChoice;
+
+  /// Ostatni tracker psa w trybie LoRa (id psa → numer węzła) – wraca po
+  /// przełączeniu Bluetooth → LoRa, żeby nie wybierać go od nowa.
+  final Map<String, int> loraDogNode = {};
+
+  /// Konfiguracja: wybrana, a bez wyboru – z przypisania trackera do psa.
+  TrackerSetup get setup {
+    final s = setupChoice;
+    if (s != null) return s;
+    final dn = dogNode;
+    return dn != null && myNode != null && dn != myNode ? TrackerSetup.lora : TrackerSetup.bluetooth;
+  }
+
+  /// Przełącza konfigurację. [recording] = trwa trening – wtedy nic nie
+  /// zmieniamy (źródło pozycji psa nie może się zmienić w trakcie) i zwracamy
+  /// komunikat. Bluetooth: tracker psa = tracker połączony z telefonem.
+  /// LoRa: wraca ostatni tracker psa w sieci LoRa albo jedyny inny T1000-E.
+  Future<String?> setSetup(TrackerSetup s, {bool recording = false}) async {
+    if (recording) return tr('Zakończ trening, żeby zmienić tryb trackera. Źródło pozycji psa nie zmienia się w trakcie treningu.');
+    final dogId = activeDog();
+    final dn = dogNode;
+    if (s == TrackerSetup.bluetooth && dn != null && dn != myNode) loraDogNode[dogId] = dn;
+    setupChoice = s;
+    if (s == TrackerSetup.bluetooth) {
+      if (myNode != null && dn != myNode) await assign(myNode!, dogId);
+    } else {
+      final remembered = loraDogNode[dogId];
+      final others = otherNodes.where((n) => n.isT1000E && (dogFor(n.num) == null || dogFor(n.num) == dogId)).toList();
+      final pick = remembered != null && remembered != myNode
+          ? remembered
+          : (others.length == 1 ? others.first.num : null);
+      if (pick != null) {
+        await assign(pick, dogId);
+      } else if (dn != null && dn == myNode) {
+        // Tracker przy telefonie nie jest trackerem psa – użytkownik wybierze z listy.
+        assigned.remove(dn);
+        if (dogNodeChoice == dn) dogNodeChoice = null;
+      }
+    }
+    notifyListeners();
+    await _save();
+    return null;
+  }
+
+  /// W trybie LoRa tracker psa musi być innym urządzeniem niż tracker przy telefonie.
+  bool get setupNeedsDogPick => setup == TrackerSetup.lora && (dogNode == null || dogNode == myNode);
+
+  /// Rytm pozycji psa (0.29.0): oczekiwany odstęp wg źródła. Valkor przez
+  /// Bluetooth – tryb trackera; Meshtastic przez Bluetooth – ustawienia
+  /// trackera albo pomiar; LoRa – zmierzony (interwału nadawania trackera
+  /// na psie telefon nie zna).
+  Cadence cadenceFor({FixSource? source, DateTime? now}) {
+    final src = source ?? dog?.fix?.source;
+    final dn = dogNode;
+    if (dn == null) return Cadence.unknown;
+    final isDirect = dn == myNode;
+    if (isDirect && (src == FixSource.valkor || (src == null && valkorActive))) {
+      final p = valkor?.periodSec?.toDouble() ?? (valkorActive ? valkorModeFor(mode).periodSec.toDouble() : null);
+      return Cadence(p, p == null ? CadenceBasis.unknown : CadenceBasis.trackerMode, PositionPath.valkorBluetooth);
+    }
+    final path = isDirect ? PositionPath.meshBluetooth : PositionPath.lora;
+    final measured = Cadence.measuredSec(diag.cadenceIntervals);
+    if (measured != null) return Cadence(measured, CadenceBasis.measured, path);
+    final cfg = isDirect ? config.expectedIntervalSec : null;
+    if (cfg != null) return Cadence(cfg, CadenceBasis.trackerMode, path);
+    return Cadence(null, CadenceBasis.unknown, path);
+  }
+
+  /// Próg utraty LoRa (s): przy szybkim rytmie (LoRa co kilka s) – 6 odstępów,
+  /// co najmniej 30 s; przy wolnym albo nieznanym – [loraSilentSec].
+  double get loraSilentLimitSec {
+    if (direct) return loraSilentSec.toDouble();
+    final e = Cadence.measuredSec(diag.cadenceIntervals);
+    if (e == null || e >= 30) return loraSilentSec.toDouble();
+    return math.max(30.0, 6 * e);
+  }
 
   /// Tryb sprzed włączenia poszukiwania (przywracany po jego wyłączeniu).
   TrackMode? _beforeSearch;
@@ -741,6 +839,14 @@ class CollarLink extends ChangeNotifier {
       deviceName = j['name'] as String?;
       dogNodeChoice = jsonInt(j['dog']);
       mode = TrackMode.values.asNameMap()[j['mode']] ?? TrackMode.walk;
+      setupChoice = TrackerSetup.values.asNameMap()[j['setup']];
+      final ld = j['loraDog'];
+      if (ld is Map) {
+        for (final e in ld.entries) {
+          final n = jsonInt(e.value);
+          if (n != null) loraDogNode['${e.key}'] = n;
+        }
+      }
       if (mode == TrackMode.search) mode = TrackMode.walk; // poszukiwanie nie przetrwa restartu
       final a = j['assign'];
       if (a is Map) {
@@ -770,6 +876,8 @@ class CollarLink extends ChangeNotifier {
         'dog': dogNodeChoice,
         'assign': {for (final e in assigned.entries) '${e.key}': e.value},
         'mode': (mode == TrackMode.search ? (_beforeSearch ?? TrackMode.walk) : mode).name,
+        if (setupChoice != null) 'setup': setupChoice!.name,
+        if (loraDogNode.isNotEmpty) 'loraDog': loraDogNode,
         if (lastSeen.isNotEmpty) 'last': {for (final e in lastSeen.entries) e.key: e.value.toJson()},
       }));
     } catch (e) {
@@ -779,6 +887,12 @@ class CollarLink extends ChangeNotifier {
 
   /// Wybór urządzenia na psie – przypisuje je do aktualnego psa.
   Future<void> chooseDog(int? node) async {
+    // 0.29.0: wybór z listy ustala też tryb trackera (tracker połączony z
+    // telefonem = Bluetooth, inne urządzenie w sieci = LoRa).
+    if (node != null && setupChoice != null && myNode != null) {
+      setupChoice = node == myNode ? TrackerSetup.bluetooth : TrackerSetup.lora;
+      if (node != myNode) loraDogNode[activeDog()] = node;
+    }
     if (node == null) {
       assigned.removeWhere((_, d) => d == activeDog());
       dogNodeChoice = null;
@@ -1351,11 +1465,17 @@ class CollarLink extends ChangeNotifier {
           }
           final n = nodes.putIfAbsent(e.node, () => CollarNode(e.node));
           // Aktywność LoRa tylko z pakietów Meshtastic (kanał Valkor to Bluetooth).
-          if (!e.valkor) n.lastHeard = t;
+          if (!e.valkor) _heard(n, t);
           n.lastPacketAt = t;
           final source = e.valkor ? FixSource.valkor : FixSource.meshtastic;
           if (fromValkorTracker) valkor!.meshFallback++;
-          n.rssi = e.rssi ?? n.rssi;
+          // RSSI/SNR tylko z pakietu radiowego (rx_rssi ≠ 0) – pakiet z własnego
+          // trackera przez Bluetooth ma 0 i nie zmienia sygnału LoRa.
+          if (e.rssi != null && e.rssi != 0) {
+            n.rssi = e.rssi;
+            n.snr = e.snr;
+            n.radioAt = t;
+          }
           diag.positions++;
           final isDog = e.node == dogNode;
           final reply = e.requestId != null && _requestIds.remove(e.requestId);
@@ -1455,7 +1575,7 @@ class CollarLink extends ChangeNotifier {
         case MeshBattery():
           final n = nodes.putIfAbsent(e.node, () => CollarNode(e.node));
           n.battery = e.level;
-          n.lastHeard = t;
+          _heard(n, t);
         case MeshConfigEvent():
           config.set(e.section, e.raw, t);
         case MeshConfigComplete():
@@ -1468,6 +1588,16 @@ class CollarLink extends ChangeNotifier {
       }
     }
     notifyListeners();
+  }
+
+  /// Pakiet Meshtastic od urządzenia [n] (aktywność radiowa). Po ciszy dłuższej
+  /// niż próg utraty LoRa zapisujemy chwilę odzyskania komunikacji.
+  void _heard(CollarNode n, DateTime t) {
+    final prev = n.lastHeard;
+    if (n.num != myNode && prev != null && t.difference(prev).inMilliseconds / 1000 > loraSilentLimitSec) {
+      n.loraRecoveredAt = t;
+    }
+    n.lastHeard = t;
   }
 
   /// Po odkryciu usług: subskrypcja kanału Valkor, jeśli tracker go ma.
@@ -1959,6 +2089,18 @@ class CollarLink extends ChangeNotifier {
     final pl = PhoneLocation.instance;
     final phoneSrc = pl.last == null ? null : (pl.last!.isMocked ? 'symulowana' : 'fused_android');
     final phoneTrusted = pl.last == null ? null : pl.trust.stable;
+    // 0.29.0: odstęp odbioru od poprzedniej pozycji na żywo i jego klasa wg rytmu źródła.
+    double? rxGap;
+    Cadence? cad;
+    if (isLiveAccepted) {
+      final prev = n.lastLiveRxAt;
+      rxGap = prev == null ? null : t.difference(prev).inMilliseconds / 1000;
+      n.lastLiveRxAt = t;
+      if (e.node == dogNode) {
+        if (rxGap != null) diag.addLiveRx(rxGap);
+        cad = cadenceFor(source: src);
+      }
+    }
     diag.addLog(FixLogEntry(
       receivedAt: t,
       node: e.node,
@@ -1999,7 +2141,9 @@ class CollarLink extends ChangeNotifier {
       gnssToBleMs: vp?.ageMs,
       rxGapSec: e.valkor && !(vp?.h.historical ?? false) ? vs?.stats.lastLiveIntervalSec : null,
       mtu: diag.mtu,
-      trackerRssi: vs?.diag?.rssi == 0 ? null : vs?.diag?.rssi,
+      // RSSI Bluetooth zmierzone przez tracker połączony z telefonem – tylko
+      // dla jego własnych pozycji (w trybie LoRa to nie jest sygnał obroży psa).
+      trackerRssi: e.node != myNode || vs?.diag?.rssi == 0 ? null : vs?.diag?.rssi,
       batteryPct: vp?.batteryPct ?? n.battery,
       batteryMv: vp?.batteryMv,
       fixQuality: p.fixQuality,
@@ -2030,7 +2174,17 @@ class CollarLink extends ChangeNotifier {
       shownText: dv?.text,
       suspectSource: f == null ? null : _suspect(f, dv, phoneTrusted, h),
       detail: vp == null ? null : vs?.details[vp.fixId],
+      positionPath: _pathOf(e.node, src).csv,
+      receiverBatteryPct: e.node != myNode && myNode != null ? nodes[myNode]?.battery : null,
+      expectedIntervalSec: cad?.expectedSec,
+      rxIntervalSec: rxGap,
+      intervalClass: rxGap == null || cad == null ? null : cad.classify(rxGap).csv,
     ));
+  }
+
+  PositionPath _pathOf(int node, FixSource src) {
+    if (node != myNode) return PositionPath.lora;
+    return src == FixSource.meshtastic ? PositionPath.meshBluetooth : PositionPath.valkorBluetooth;
   }
 
   /// Które urządzenie najpewniej odpowiada za błąd odległości (heurystyka do CSV).
@@ -2085,13 +2239,22 @@ class CollarLink extends ChangeNotifier {
 
   double get meshLiveLimitSec {
     final m = diag.medianInterval;
+    if (m != null && m < FreshnessLimits.fastMeshMaxSec) return FreshnessLimits.fastMesh(m).liveSec;
     return m == null ? 45 : (m * 3).clamp(45, 600).toDouble();
   }
 
   /// Progi aktualności dla pomiaru [f]: Valkor – wg trybu trackera,
-  /// Meshtastic (także tryb awaryjny) – wg rzeczywistego odstępu.
-  FreshnessLimits limitsFor(CollarFix f) =>
-      f.source == FixSource.meshtastic || valkor?.confirmed != true ? FreshnessLimits.mesh(meshLiveLimitSec) : valkorLimits;
+  /// Meshtastic (także tryb awaryjny) – wg rzeczywistego odstępu. 0.29.0:
+  /// szybka LoRa (pozycja co kilka s) ma progi jak tryb trackera – pozycja
+  /// sprzed 40 s nie jest już „na żywo”.
+  FreshnessLimits limitsFor(CollarFix f) {
+    if (f.source == FixSource.meshtastic || valkor?.confirmed != true) {
+      final m = diag.medianInterval;
+      if (m != null && m < FreshnessLimits.fastMeshMaxSec) return FreshnessLimits.fastMesh(m);
+      return FreshnessLimits.mesh(meshLiveLimitSec);
+    }
+    return valkorLimits;
+  }
 
   /// Ocena wieku pozycji psa (null = brak pomiaru na żywo).
   Freshness? freshness({DateTime? now, String? dogId}) {
@@ -2141,7 +2304,7 @@ class CollarLink extends ChangeNotifier {
       }
     }
     final heardAge = d?.lastHeard == null ? null : t.difference(d!.lastHeard!).inSeconds;
-    final loraSilent = !direct && (heardAge == null || heardAge > loraSilentSec);
+    final loraSilent = !direct && (heardAge == null || heardAge > loraSilentLimitSec);
     if (f == null) return loraSilent ? DogLink.loraSilent : DogLink.waitingGps;
     if (loraSilent) return DogLink.loraSilent;
     return fr == Freshness.noData ? DogLink.noData : DogLink.stale;
@@ -2262,9 +2425,15 @@ class CollarLink extends ChangeNotifier {
       }
       final d = nodes[dn];
       final heard = d?.lastHeard == null ? null : t.difference(d!.lastHeard!).inSeconds;
-      if (heard == null || heard > loraSilentSec) return ConnIndicator(name, IndicatorLevel.bad, tr('brak sygnału LoRa od psa'));
-      return ConnIndicator(name, IndicatorLevel.ok,
-          d?.rssi == null ? tr('słyszany {0} s temu', [heard]) : tr('słyszany {0} s temu, {1} dBm', [heard, d!.rssi!]));
+      if (heard == null || heard > loraSilentLimitSec) return ConnIndicator(name, IndicatorLevel.bad, tr('brak sygnału LoRa od psa'));
+      final q = LoraSignal.of(d!.rssi, d.snr);
+      final sig = [
+        if (d.rssi != null) '${d.rssi} dBm',
+        if (d.snr != null) 'SNR ${d.snr!.toStringAsFixed(1).replaceAll('.', ',')} dB',
+        if (q != null) q.label,
+      ].join(' · ');
+      return ConnIndicator(name, q == LoraSignal.weak ? IndicatorLevel.warn : IndicatorLevel.ok,
+          sig.isEmpty ? tr('słyszany {0} s temu', [heard]) : '${tr('słyszany {0} s temu', [heard])} · $sig');
     }
 
     return [bt, valkorInd(), gnssInd(), phoneInd(), loraInd()];
@@ -2284,6 +2453,8 @@ class CollarLink extends ChangeNotifier {
     dogNodeChoice = null;
     assigned.clear();
     mode = TrackMode.walk;
+    setupChoice = null;
+    loraDogNode.clear();
     _beforeSearch = null;
     nodes.clear();
     diag.clear();

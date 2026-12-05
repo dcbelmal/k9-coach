@@ -313,7 +313,7 @@ void main() {
     expect(sum.initialWaitSec, closeTo(30, 0.1));
     expect(sum.maxGapSec, lessThan(3), reason: 'oczekiwanie na pierwszą pozycję nie jest przerwą transmisji');
     final csv = ft.csv(c, now: at(63));
-    expect(csv, startsWith('csv;schemat;2'));
+    expect(csv, startsWith('csv;schemat;3'));
     expect(csv, contains('podsumowanie_testu;historia_duplikaty;10'));
     expect(csv, contains('podsumowanie_testu;oczekiwanie_na_pierwsza_pozycje_s;30.'));
     final row = csv.split('\n').firstWhere((l) => l.contains(';ok;') || l.contains(';postoj;'));

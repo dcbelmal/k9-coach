@@ -44,6 +44,7 @@ class Notifications {
     }
     try {
       await _plugin.initialize(
+        onDidReceiveNotificationResponse: _onResponse,
         settings: InitializationSettings(
           android: AndroidInitializationSettings('@drawable/ic_stat_valkor'),
           iOS: DarwinInitializationSettings(
@@ -115,14 +116,41 @@ class Notifications {
     color: Color(0xFFF5821F),
   );
 
+  /// 0.29.0: dotknięcie karty aktywnego treningu (także na ekranie blokady)
+  /// i przyciski Pauza / Wznów. Ustawiane w main.dart (bez zależności od ekranów).
+  static void Function()? onOpenTraining;
+  static void Function(String action)? onTrainingAction;
+  static const payloadTraining = 'trening_aktywny';
+  static const actionPause = 'pauza', actionResume = 'wznow';
+
+  static void _onResponse(NotificationResponse r) {
+    final a = r.actionId;
+    if (a != null && a.isNotEmpty) {
+      onTrainingAction?.call(a);
+    }
+    if (r.payload == payloadTraining) onOpenTraining?.call();
+  }
+
   /// Pokazuje lub odświeża stałe powiadomienie o trwającym treningu.
-  Future<void> showLive({required String title, required String body, DateTime? chronoBase}) async {
+  ///
+  /// 0.29.0: karta aktywnego spaceru/treningu na ekranie blokady – widoczność
+  /// publiczna (treść widoczna bez odblokowania: imię psa, czas, dystans,
+  /// łączność, bateria trackera, wiek pozycji), rozwinięty tekst [lines],
+  /// dotknięcie otwiera trening, przycisk Pauza/Wznów ([paused]).
+  Future<void> showLive(
+      {required String title,
+      required String body,
+      DateTime? chronoBase,
+      List<String> lines = const [],
+      String? htmlBig,
+      bool? paused}) async {
     if (!_ready) return;
     try {
       await _plugin.show(
         id: liveId,
         title: title,
         body: body,
+        payload: payloadTraining,
         notificationDetails: NotificationDetails(
           android: AndroidNotificationDetails(
             _liveChannel.channelId,
@@ -135,8 +163,17 @@ class Notifications {
             onlyAlertOnce: true,
             ongoing: true,
             autoCancel: false,
-            visibility: NotificationVisibility.private,
+            visibility: NotificationVisibility.public,
             category: AndroidNotificationCategory.workout,
+            styleInformation: htmlBig != null
+                ? BigTextStyleInformation(htmlBig, htmlFormatBigText: true, contentTitle: title, htmlFormatContentTitle: false)
+                : (lines.isEmpty ? null : BigTextStyleInformation(lines.join('\n'), contentTitle: title)),
+            actions: paused == null
+                ? null
+                : [
+                    AndroidNotificationAction(paused ? actionResume : actionPause, paused ? tr('Wznów') : tr('Pauza'),
+                        showsUserInterface: true, cancelNotification: false),
+                  ],
             showWhen: chronoBase != null,
             usesChronometer: chronoBase != null,
             when: chronoBase?.millisecondsSinceEpoch,

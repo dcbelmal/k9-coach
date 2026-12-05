@@ -511,7 +511,20 @@ class FixLogEntry {
   /// fixId) – dopisywane, gdy dotrą (zwykle kilka ms po pozycji).
   ValkorFixDetail? detail;
 
+  /// 0.29.0: droga pozycji (valkor_bluetooth / meshtastic_bluetooth / lora),
+  /// bateria trackera przy telefonie (tryb LoRa), oczekiwany odstęp wg źródła
+  /// i klasa odstępu odbioru od poprzedniej pozycji na żywo.
+  final String? positionPath;
+  final int? receiverBatteryPct;
+  final double? expectedIntervalSec, rxIntervalSec;
+  final String? intervalClass;
+
   FixLogEntry({
+    this.positionPath,
+    this.receiverBatteryPct,
+    this.expectedIntervalSec,
+    this.rxIntervalSec,
+    this.intervalClass,
     this.filteredLat,
     this.filteredLng,
     this.phoneRawLat,
@@ -602,7 +615,9 @@ class FixLogEntry {
       'fw_lat_przed_filtracja;fw_lng_przed_filtracja;fw_wspolrzedne_zgodne;fw_identyczne_surowe;fw_jakosc_gga;'
       'fw_status_rmc;fw_gst_lat_m;fw_gst_lng_m;fw_skok_podejrzany;fw_odzyskiwanie;fw_wiek_odzyskania_s;'
       'fw_przerwa_ms;fw_skok_m;fw_prog_nawigacji_statycznej;fw_tryb_nawigacji;fw_satelity_surowe;'
-      'fw_hdop_surowy;fw_predkosc_surowa_m_s;cn0';
+      'fw_hdop_surowy;fw_predkosc_surowa_m_s;cn0;'
+      // 0.29.0
+      'sciezka_pozycji;bateria_odbiornika_proc;oczekiwany_odstep_s;odstep_odbioru_s;klasa_odstepu';
 
   String toCsv() {
     String n(num? v, [int digits = 1]) => v == null ? '' : (v is int ? '$v' : v.toStringAsFixed(digits));
@@ -679,6 +694,11 @@ class FixLogEntry {
       (shownText ?? '').replaceAll(';', ','),
       suspectSource ?? '',
       ..._detailCsv(),
+      positionPath ?? '',
+      n(receiverBatteryPct),
+      n(expectedIntervalSec, 2),
+      n(rxIntervalSec, 3),
+      intervalClass ?? '',
     ].join(';');
   }
 
@@ -894,6 +914,19 @@ class CollarDiagnostics {
 
   Spread? get rxSpread => rxIntervals.length < 2 ? null : Spread.of(rxIntervals);
 
+  /// 0.29.0: odstępy odbioru między przyjętymi pozycjami psa na żywo (bez
+  /// duplikatów, historii i odrzuconych) – podstawa zmierzonego rytmu LoRa.
+  final List<double> liveRxIntervals = [];
+
+  void addLiveRx(double s) {
+    if (s <= 0 || s > 3600) return;
+    liveRxIntervals.add(s);
+    if (liveRxIntervals.length > 60) liveRxIntervals.removeAt(0);
+  }
+
+  /// Odstępy do wyznaczenia rytmu: z pozycji na żywo, a gdy ich za mało – z wszystkich pakietów.
+  List<double> get cadenceIntervals => liveRxIntervals.length >= 4 ? liveRxIntervals : rxIntervals;
+
   void addBleEvent(DateTime t, String kind, [String? detail]) {
     bleEvents.add(BleEvent(t, kind, detail));
     if (bleEvents.length > 500) bleEvents.removeAt(0);
@@ -1044,6 +1077,7 @@ class CollarDiagnostics {
     intervals.clear();
     rxIntervals.clear();
     _lastRxAt = null;
+    liveRxIntervals.clear();
     bleEvents.clear();
     bleErrorCodes.clear();
     disconnectReasons.clear();

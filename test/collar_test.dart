@@ -248,8 +248,14 @@ void main() {
       ]);
       await tester.pumpWidget(app());
       await tester.pump();
+      // 0.29.0: nad listą – przełącznik trybu i karty trackerów (tryb LoRa wywnioskowany z przypisania).
+      expect(c.setup, TrackerSetup.lora);
+      expect(find.text('2 trackery · LoRa'), findsOneWidget);
+      expect(find.text('Tracker przy telefonie'), findsOneWidget);
+      await tester.scrollUntilVisible(find.text('Które urządzenie jest na psie?'), 300);
       expect(find.text('Które urządzenie jest na psie?'), findsOneWidget);
-      expect(find.text('Pies Gamora'), findsOneWidget);
+      // Nazwa trackera psa: na karcie LoRa i na liście wyboru.
+      expect(find.text('Pies Gamora', skipOffstage: false), findsNWidgets(2));
       expect(c.dogNode, 2);
       await tester.tap(find.textContaining('To połączone z telefonem'));
       await tester.pump();

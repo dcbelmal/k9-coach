@@ -437,7 +437,7 @@ void main() {
       expect(r.missingLiveSeconds, 50);
       final csv = ft.csv(c, now: at(190.5));
       expect(csv, contains('liczniki_testu;utracone_pakiety_protokolu;0'));
-      expect(csv, contains('liczniki_testu;brakujace_pozycje_na_zywo_1hz;50'));
+      expect(csv, contains('liczniki_testu;brakujace_pozycje_szacowane;50'));
       expect(csv, contains('zasieg;rssi_tracker_sr_dbm;niedostepne'));
       expect(ft.extraRows(c, now: at(190.5)).map((e) => e.$1), contains('Pierwsza pozycja po utracie'));
     });

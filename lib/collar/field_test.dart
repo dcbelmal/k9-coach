@@ -10,7 +10,9 @@ import '../l10n/l10n.dart';
 import 'collar_link.dart';
 import 'distance_view.dart';
 import '../gps/dog_stats.dart' show maxSegmentSpeedMs;
+import '../gps/dog_track_builder.dart';
 import '../gps/recorder.dart';
+import 'fix_filter.dart' show FixFilter;
 
 enum FieldTestKind {
   standstill('postoj', 'Test postoju'),
@@ -32,12 +34,19 @@ enum FieldTestKind {
 class FieldTestSnapshot {
   final DateTime at;
   final int? batteryPct, batteryMv;
-  final int reconnects, toBackground;
-  const FieldTestSnapshot(this.at, {this.batteryPct, this.batteryMv, this.reconnects = 0, this.toBackground = 0});
 
+  /// 0.29.0: bateria trackera przy telefonie (tryb LoRa; null = tryb Bluetooth / brak danych).
+  final int? receiverBatteryPct;
+  final int reconnects, toBackground;
+  const FieldTestSnapshot(this.at,
+      {this.batteryPct, this.batteryMv, this.receiverBatteryPct, this.reconnects = 0, this.toBackground = 0});
+
+  /// Napięcie z kanału Valkor należy do trackera połączonego przez Bluetooth –
+  /// w trybie LoRa to tracker przy telefonie, nie obroża psa (do 0.28.x mylone).
   static FieldTestSnapshot of(CollarLink c, DateTime t) => FieldTestSnapshot(t,
       batteryPct: c.dog?.battery,
-      batteryMv: c.valkor?.batteryMv ?? c.valkor?.status?.batteryMv,
+      batteryMv: c.direct ? (c.valkor?.batteryMv ?? c.valkor?.status?.batteryMv) : null,
+      receiverBatteryPct: c.direct ? null : TrackerStatus.receiverBattery(c),
       reconnects: c.diag.reconnects,
       toBackground: AppState.instance.toBackground);
 }
@@ -62,7 +71,31 @@ class FieldTestSummary {
   /// Czas od ponownego połączenia Bluetooth do pierwszej aktualnej pozycji (s).
   final List<double> recoverySec;
   final int valkorPackets, valkorLost;
+
+  /// 0.29.0: rytm źródła i klasyfikacja odstępów odbioru w oknie testu.
+  final Cadence cadence;
+  final CadenceReport? cadenceReport;
+
+  /// Dlaczego odsetka utraconych pakietów nie podajemy (null = podany).
+  final String? lossNote;
+
+  /// Telemetria radiowa: RSSI / SNR LoRa (tylko pakiety, które przeszły przez radio).
+  final double? meanLoraRssi, minLoraRssi, meanSnr, minSnr;
+  final int? receiverBatteryStartPct, receiverBatteryEndPct;
+
+  /// Odrzucone pomiary wg powodu (kod → liczba).
+  final Map<String, int> rejectedBy;
   const FieldTestSummary({
+    this.cadence = Cadence.unknown,
+    this.cadenceReport,
+    this.lossNote,
+    this.meanLoraRssi,
+    this.minLoraRssi,
+    this.meanSnr,
+    this.minSnr,
+    this.receiverBatteryStartPct,
+    this.receiverBatteryEndPct,
+    this.rejectedBy = const {},
     required this.freshPositions,
     required this.rejected,
     required this.historical,
@@ -89,21 +122,34 @@ class FieldTestSummary {
 
   List<(String, String)> rows() {
     String n(double? v, [int d = 2]) => v == null ? '–' : v.toStringAsFixed(d).replaceAll('.', ',');
+    final cr = cadenceReport;
+    final na = tr('niedostępne');
     return [
+      (tr('Źródło pozycji'), cadence.path.label),
+      (tr('Oczekiwany odstęp'), cadence.label),
       (tr('Świeże pozycje'), '$freshPositions'),
       (tr('Odstęp odbioru: średnia / mediana'), '${n(meanRxSec)} / ${n(medianRxSec)} s'),
+      if (cr != null)
+        (tr('Odstępy: zgodne z rytmem / opóźnione / przerwy'),
+            cadence.known ? '${cr.onTime} / ${cr.delayed} / ${cr.gaps}' : tr('nie do oceny ({0})', [cr.unassessed])),
       (tr('Oczekiwanie na pierwszą pozycję'), initialWaitSec == null ? '–' : '${n(initialWaitSec, 1)} s'),
       (tr('Najdłuższa przerwa transmisji'), '${n(maxGapSec, 1)} s'),
-      (tr('Utracone pakiety Valkor'), lossPct == null ? '–' : '${n(lossPct)} % ($valkorLost / ${valkorPackets + valkorLost})'),
+      (tr('Utracone pakiety'), lossPct == null ? '$na${lossNote == null ? '' : ' – $lossNote'}' : '${n(lossPct)} % ($valkorLost / ${valkorPackets + valkorLost})'),
       (tr('Średnia dokładność GNSS'), meanAccuracyM == null ? '–' : '${n(meanAccuracyM)} m'),
-      (tr('RSSI telefon / tracker'), '${n(meanPhoneRssi, 0)} / ${n(meanTrackerRssi, 0)} dBm'),
+      (tr('RSSI LoRa: śr. / min'), meanLoraRssi == null ? na : '${n(meanLoraRssi, 0)} / ${n(minLoraRssi, 0)} dBm'),
+      (tr('SNR LoRa: śr. / min'), meanSnr == null ? na : '${n(meanSnr, 1)} / ${n(minSnr, 1)} dB'),
+      (tr('RSSI Bluetooth: telefon / tracker'),
+          '${meanPhoneRssi == null ? na : '${n(meanPhoneRssi, 0)} dBm'} / ${meanTrackerRssi == null ? na : '${n(meanTrackerRssi, 0)} dBm'}'),
       (tr('Bateria: początek → koniec'),
           '${batteryStartPct ?? '–'}% (${batteryStartMv ?? '–'} mV) → ${batteryEndPct ?? '–'}% (${batteryEndMv ?? '–'} mV)'),
+      if (receiverBatteryStartPct != null || receiverBatteryEndPct != null)
+        (tr('Bateria trackera przy telefonie'), '${receiverBatteryStartPct ?? '–'}% → ${receiverBatteryEndPct ?? '–'}%'),
       (tr('Ponowne połączenia'), '$reconnects'),
       (tr('Odzyskanie aktualnej pozycji po połączeniu'),
           recoverySec.isEmpty ? '–' : recoverySec.map((s) => '${n(s, 1)} s').join(', ')),
       (tr('Przejścia aplikacji do tła'), '$toBackground'),
       (tr('Odrzucone pomiary / historyczne'), '$rejected / $historical'),
+      if (rejectedBy.isNotEmpty) (tr('Odrzucone wg powodu'), rejectedBy.entries.map((e) => '${e.key} ${e.value}').join(', ')),
       (tr('Duplikaty historii'), '$historyDuplicates'),
     ];
   }
@@ -117,7 +163,25 @@ class FieldTestSummary {
       // 0.27.6: bez początkowego oczekiwania na pozycję (osobny wiersz).
       'podsumowanie_testu;najdluzsza_przerwa_s;${n(maxGapSec)}',
       'podsumowanie_testu;oczekiwanie_na_pierwsza_pozycje_s;${n(initialWaitSec)}',
-      'podsumowanie_testu;utracone_pakiety_proc;${n(lossPct)}',
+      'podsumowanie_testu;zrodlo_pozycji;${cadence.path.csv}',
+      'podsumowanie_testu;oczekiwany_odstep_s;${n(cadence.expectedSec)}',
+      'podsumowanie_testu;oczekiwany_odstep_podstawa;${cadence.basis.csv}',
+      'podsumowanie_testu;prog_zgodny_z_rytmem_s;${cadence.known ? n(cadence.onTimeMaxSec) : ''}',
+      'podsumowanie_testu;prog_przerwy_s;${cadence.known ? n(cadence.gapMinSec) : ''}',
+      'podsumowanie_testu;odstepy_zgodne_z_rytmem;${cadenceReport?.onTime ?? ''}',
+      'podsumowanie_testu;odstepy_opoznione;${cadenceReport?.delayed ?? ''}',
+      'podsumowanie_testu;odstepy_przerwy;${cadenceReport?.gaps ?? ''}',
+      'podsumowanie_testu;odstepy_nie_do_oceny;${cadenceReport?.unassessed ?? ''}',
+      // 0.29.0: puste = nie da się wiarygodnie policzyć (LoRa/Meshtastic nie numeruje pakietów).
+      'podsumowanie_testu;utracone_pakiety_proc;${lossPct == null ? 'niedostepne' : n(lossPct)}',
+      if (lossNote != null) 'podsumowanie_testu;utracone_pakiety_uwaga;$lossNote',
+      'podsumowanie_testu;lora_rssi_sredni_dbm;${n(meanLoraRssi, 1)}',
+      'podsumowanie_testu;lora_rssi_min_dbm;${n(minLoraRssi, 0)}',
+      'podsumowanie_testu;lora_snr_sredni_db;${n(meanSnr, 2)}',
+      'podsumowanie_testu;lora_snr_min_db;${n(minSnr, 2)}',
+      'podsumowanie_testu;bateria_odbiornika_start_proc;${n(receiverBatteryStartPct)}',
+      'podsumowanie_testu;bateria_odbiornika_koniec_proc;${n(receiverBatteryEndPct)}',
+      'podsumowanie_testu;odrzucone_wg_powodu;${rejectedBy.entries.map((e) => '${e.key}=${e.value}').join(',')}',
       'podsumowanie_testu;pakiety_valkor;$valkorPackets',
       'podsumowanie_testu;pakiety_valkor_utracone;$valkorLost',
       'podsumowanie_testu;dokladnosc_gnss_srednia_m;${n(meanAccuracyM)}',
@@ -223,9 +287,13 @@ class RangeStats {
   final double? trackerRssiMean, trackerRssiMin;
   final List<GapInfo> gaps;
 
-  /// Czas bez pozycji na żywo (suma przerw > 2 s) i brakujące pozycje 1 Hz.
+  /// Czas bez pozycji na żywo i szacowane brakujące pozycje (0.29.0: wg rytmu
+  /// źródła – nadwyżka ponad oczekiwany odstęp w opóźnieniach i przerwach;
+  /// do 0.28.x zakładano 1 Hz). [missingKnown] false = rytm nieznany.
   final double noPositionSec;
   final int missingLiveSeconds;
+  final bool missingKnown;
+  final double delaySec;
   final String historyState;
   const RangeStats({
     this.currentM,
@@ -241,23 +309,38 @@ class RangeStats {
     required this.gaps,
     required this.noPositionSec,
     required this.missingLiveSeconds,
+    this.missingKnown = true,
+    this.delaySec = 0,
     required this.historyState,
   });
 }
 
 /// Podsumowanie testu dynamicznego (bieg psa).
 class DynamicStats {
+  /// [dogPathM] – droga diagnostyczna (suma przesunięć większych niż
+  /// niepewność, bez filtra postoju); [trainingPathM] – ten sam algorytm co
+  /// dystans treningu, liczony tylko z pozycji tego testu.
   final double dogPathM, phonePathM;
+  final double trainingPathM;
   final double? maxSpeedMs, meanMovingSpeedMs, maxFromPhoneM;
-  final double movingSec, stillSec;
+
+  /// 0.29.0: prędkość maks. z odcinków ≥ 3 s (jak w treningu) i czas bez
+  /// danych (przerwy dłuższe niż próg rytmu – nie wiadomo, co pies robił).
+  final double? maxSegmentSpeedMs;
+  final double movingSec, stillSec, unknownSec;
+  final int stillRejected;
   const DynamicStats(
       {required this.dogPathM,
       required this.phonePathM,
+      this.trainingPathM = 0,
       this.maxSpeedMs,
       this.meanMovingSpeedMs,
       this.maxFromPhoneM,
+      this.maxSegmentSpeedMs,
       required this.movingSec,
-      required this.stillSec});
+      required this.stillSec,
+      this.unknownSec = 0,
+      this.stillRejected = 0});
 }
 
 class FieldTest {
@@ -305,16 +388,49 @@ class FieldTest {
 
   static bool _fresh(FixLogEntry e) => (e.verdict == 'ok' || e.verdict == 'postoj') && !e.historical;
 
+  /// Odstępy odbioru (s) między kolejnymi świeżymi pozycjami z tego samego źródła.
+  static List<double> _rxIntervals(List<FixLogEntry> fresh) => [
+        for (var i = 1; i < fresh.length; i++)
+          if (fresh[i].source == fresh[i - 1].source) fresh[i].receivedAt.difference(fresh[i - 1].receivedAt).inMilliseconds / 1000
+      ];
+
+  /// Rytm transmisji w oknie testu (0.29.0). Valkor przez Bluetooth – wg trybu
+  /// trackera; LoRa / Meshtastic – mediana odstępów w tym teście (a przy
+  /// zbyt małej liczbie pozycji – rytm zmierzony w całej sesji).
+  Cadence cadence(CollarLink c, {DateTime? now}) {
+    final t = now ?? DateTime.now();
+    final fresh = [for (final e in entries(c.diag, t)) if (_fresh(e)) e];
+    final paths = <String, int>{};
+    for (final e in fresh) {
+      final p = e.positionPath;
+      if (p != null) paths[p] = (paths[p] ?? 0) + 1;
+    }
+    PositionPath? path;
+    if (paths.isNotEmpty) {
+      final top = (paths.entries.toList()..sort((a, b) => b.value.compareTo(a.value))).first.key;
+      path = PositionPath.values.firstWhere((p) => p.csv == top, orElse: () => PositionPath.unknown);
+    } else if (fresh.isNotEmpty) {
+      // Wpisy sprzed 0.29.0: wg źródła pomiaru.
+      path = fresh.last.source == 'meshtastic' ? (c.direct ? PositionPath.meshBluetooth : PositionPath.lora) : PositionPath.valkorBluetooth;
+    }
+    if (path == PositionPath.valkorBluetooth) {
+      final cv = c.cadenceFor(source: FixSource.valkor);
+      if (cv.known) return cv;
+      return const Cadence(1, CadenceBasis.trackerMode, PositionPath.valkorBluetooth);
+    }
+    final m = Cadence.measuredSec(_rxIntervals(fresh));
+    if (path != null && m != null) return Cadence(m, CadenceBasis.measured, path);
+    final cs = c.cadenceFor(source: FixSource.meshtastic);
+    return path == null ? cs : Cadence(cs.expectedSec, cs.basis, path);
+  }
+
   FieldTestSummary summary(CollarLink c, {DateTime? now}) {
     final t = now ?? DateTime.now();
     final es = entries(c.diag, t);
     final fresh = [for (final e in es) if (_fresh(e)) e];
+    final cad = cadence(c, now: t);
     // Odstępy odbioru między świeżymi pozycjami z tego samego źródła.
-    final rx = <double>[];
-    for (var i = 1; i < fresh.length; i++) {
-      if (fresh[i].source != fresh[i - 1].source) continue;
-      rx.add(fresh[i].receivedAt.difference(fresh[i - 1].receivedAt).inMilliseconds / 1000);
-    }
+    final rx = _rxIntervals(fresh);
     final to = endedAt ?? t;
     var maxGap = rx.isEmpty ? null : rx.reduce(math.max);
     // Przerwa od ostatniej pozycji do końca testu też się liczy. Oczekiwanie od
@@ -345,17 +461,41 @@ class FieldTest {
       (ev.kind == BleEvent.connected ? recovery : lossTo).add(sec);
     }
     final endSnap = end ?? FieldTestSnapshot.of(c, t);
+    // 0.29.0: utracone pakiety tylko z numeracji pakietów Valkor przez
+    // Bluetooth. LoRa (Meshtastic) nie numeruje pozycji – „niedostępne”, nie 0%.
+    final numbered = cad.path.numbered && v != null && packets + lost > 0;
+    final lora = [for (final e in fresh) if (e.loraRssi != null) e];
+    final rejectedBy = <String, int>{};
+    for (final e in es) {
+      if (e.verdict == 'ok' || e.verdict == 'postoj') continue;
+      rejectedBy[e.verdict] = (rejectedBy[e.verdict] ?? 0) + 1;
+    }
     return FieldTestSummary(
+      cadence: cad,
+      cadenceReport: CadenceReport.of(cad, rx),
+      lossNote: numbered
+          ? null
+          : (cad.path == PositionPath.lora || cad.path == PositionPath.meshBluetooth
+              ? tr('Meshtastic/LoRa nie numeruje pakietów z pozycją')
+              : tr('brak numerowanych pakietów w oknie testu')),
+      meanLoraRssi: mean([for (final e in lora) e.loraRssi!]),
+      minLoraRssi: _minOf([for (final e in lora) e.loraRssi!.toDouble()]),
+      meanSnr: mean([for (final e in lora) if (e.snr != null) e.snr!]),
+      minSnr: _minOf([for (final e in lora) if (e.snr != null) e.snr!]),
+      receiverBatteryStartPct: start.receiverBatteryPct,
+      receiverBatteryEndPct: endSnap.receiverBatteryPct,
+      rejectedBy: rejectedBy,
       freshPositions: fresh.length,
       rejected: es.where((e) => e.verdict != 'ok' && e.verdict != 'postoj').length,
       historical: es.where((e) => e.historical).length,
       meanRxSec: mean(rx),
       medianRxSec: median(rx),
       maxGapSec: maxGap,
-      lossPct: v == null || packets + lost <= 0 ? null : lost * 100 / (packets + lost),
+      lossPct: numbered ? lost * 100 / (packets + lost) : null,
       meanAccuracyM: mean([for (final e in fresh) if (e.accuracyM != null) e.accuracyM!]),
       meanPhoneRssi: mean([for (final e in fresh) if (e.bleRssi != null) e.bleRssi!]),
-      meanTrackerRssi: mean([for (final e in fresh) if (e.trackerRssi != null) e.trackerRssi!]),
+      // RSSI Bluetooth zmierzone przez tracker – tylko pozycje przez Bluetooth (nie LoRa).
+      meanTrackerRssi: mean([for (final e in fresh) if (e.trackerRssi != null && e.positionPath != PositionPath.lora.csv) e.trackerRssi!]),
       batteryStartPct: start.batteryPct,
       batteryEndPct: endSnap.batteryPct,
       batteryStartMv: start.batteryMv,
@@ -373,6 +513,7 @@ class FieldTest {
 
   /// Przerwy w pozycjach na żywo dłuższe niż [minSec] (z odległością przed i po).
   List<GapInfo> gaps(CollarDiagnostics d, DateTime now, {double minSec = 2}) {
+    // Uwaga: [minSec] domyślnie 2 s (1 Hz); [range] podaje próg wg rytmu źródła.
     final fresh = [for (final e in entries(d, now)) if (_fresh(e)) e];
     double? m(FixLogEntry e) => e.filteredDistanceM ?? e.distanceM;
     final out = <GapInfo>[];
@@ -394,9 +535,13 @@ class FieldTest {
     final es = entries(c.diag, t);
     final fresh = [for (final e in es) if (_fresh(e)) e];
     double? m(FixLogEntry e) => e.filteredDistanceM ?? e.distanceM;
-    final gs = gaps(c.diag, t);
-    // Utrata = przerwa > 5 s; potwierdzone ponowne połączenie = zdarzenie Bluetooth „połączono”.
-    final losses = gs.where((g) => g.sec > 5).toList();
+    // 0.29.0: przerwa = odstęp dłuższy niż zgodny z rytmem źródła (1 Hz: 2 s,
+    // LoRa 5 s: 7,5 s); utrata = co najmniej 5 s i ponad próg przerwy rytmu.
+    final cad = cadence(c, now: t);
+    final gs = gaps(c.diag, t, minSec: cad.onTimeMaxSec);
+    final rep = CadenceReport.of(cad, [for (final g in gs) g.sec]);
+    // Utrata = przerwa ≥ próg; potwierdzone ponowne połączenie = zdarzenie Bluetooth „połączono”.
+    final losses = gs.where((g) => g.sec > math.max(5.0, cad.gapMinSec)).toList();
     double? atReconnect;
     for (final ev in events(c.diag, t).reversed) {
       if (ev.kind != BleEvent.connected) continue;
@@ -423,8 +568,10 @@ class FieldTest {
       trackerRssiMean: _meanOf(tracker),
       trackerRssiMin: _minOf(tracker),
       gaps: gs,
-      noPositionSec: gs.fold(0.0, (a, g) => a + g.sec),
-      missingLiveSeconds: gs.fold(0, (a, g) => a + math.max(0, g.sec.round() - 1)),
+      noPositionSec: cad.known ? rep.noPositionSec + rep.delaySec : gs.fold(0.0, (a, g) => a + g.sec),
+      missingLiveSeconds: rep.missedEstimate ?? 0,
+      missingKnown: cad.known,
+      delaySec: rep.delaySec,
       historyState: hs,
     );
   }
@@ -441,19 +588,55 @@ class FieldTest {
         if (f.gapSec == 0 && !f.at.isBefore(startedAt) && !f.at.isAfter(to)) (LatLng(f.lat, f.lng), f.accuracyM)
     ]);
     final speeds = [for (final e in fresh) if (e.speedMs != null) e.speedMs!];
-    var moving = 0.0, still = 0.0;
+    // 0.29.0: próg przerwy wg rytmu źródła. Do 0.28.x stałe 5 s – przy LoRa
+    // co 5,01 s każdy odstęp był „przerwą” i czas ruchu/postoju wynosił 0.
+    final cad = cadence(c, now: t);
+    final gapLimit = math.max(5.0, cad.gapMinSec);
+    const dist = Distance(roundResult: false);
+    var moving = 0.0, still = 0.0, unknown = 0.0;
+    double? maxSeg;
     for (var i = 1; i < fresh.length; i++) {
-      final dt = fresh[i].receivedAt.difference(fresh[i - 1].receivedAt).inMilliseconds / 1000;
-      if (dt > 5) continue; // przerwa – nie wiadomo, co pies robił
-      if ((fresh[i].speedMs ?? 0) >= 0.5) {
+      final a = fresh[i - 1], b = fresh[i];
+      final dt = b.receivedAt.difference(a.receivedAt).inMilliseconds / 1000;
+      if (dt > gapLimit) {
+        unknown += dt; // przerwa – nie wiadomo, co pies robił
+        continue;
+      }
+      // Prędkość z odbiornika, a gdy jej brak (Meshtastic bez pola prędkości) –
+      // z przesunięcia, tylko gdy większe niż niepewność (inaczej to dryf).
+      final ft = (b.fixAt ?? b.receivedAt).difference(a.fixAt ?? a.receivedAt).inMilliseconds / 1000;
+      final d = dist(LatLng(a.lat, a.lng), LatLng(b.lat, b.lng));
+      // Różnica dwóch pomiarów z niepewnością σ ma rozrzut ~1,4 σ – próg 1,5 × dokładność.
+      final r = math.max(FixFilter.minMoveM, 1.5 * math.max(a.accuracyM ?? 8, b.accuracyM ?? 8));
+      final derived = ft > 0 && d > r ? d / ft : 0.0;
+      if (ft >= 3 && d > r) maxSeg = math.max(maxSeg ?? 0, d / ft);
+      if ((b.speedMs ?? derived) >= 0.5) {
         moving += dt;
       } else {
         still += dt;
       }
     }
+    // Dystans treningowy tylko z pozycji tego testu (ten sam algorytm co trening).
+    final b = DogTrackBuilder(gapSec: math.max(gapLimit, c.valkorLimits.trackGapSec))..nominalIntervalSec = cad.expectedSec ?? 1;
+    final t0 = fresh.isEmpty ? null : fresh.first.fixAt ?? fresh.first.receivedAt;
+    for (final e in fresh) {
+      final at = e.fixAt ?? e.receivedAt;
+      b.add(DogSample(at, at.difference(t0!).inMilliseconds / 1000, 0, e.lat, e.lng,
+          speedMs: e.speedMs,
+          accuracyM: e.dogSigmaM ?? e.accuracyM,
+          source: e.source == 'meshtastic' ? FixSource.meshtastic : FixSource.valkor,
+          trusted: e.trusted ?? true,
+          weak: e.gnssState == 'slaba_jakosc',
+          correction: e.correction ?? false,
+          trackerStill: e.stationaryFlag));
+    }
     return DynamicStats(
       dogPathM: dog,
       phonePathM: ph,
+      trainingPathM: b.meters,
+      maxSegmentSpeedMs: maxSeg,
+      unknownSec: unknown,
+      stillRejected: b.stillRejected,
       maxSpeedMs: _maxOf(speeds),
       meanMovingSpeedMs: _meanOf(speeds.where((v) => v >= 0.5)),
       maxFromPhoneM: _maxOf([for (final e in fresh) if ((e.filteredDistanceM ?? e.distanceM) != null) e.filteredDistanceM ?? e.distanceM!]),
@@ -488,9 +671,10 @@ class FieldTest {
     String n(double? v, [int d = 1]) => v == null ? '–' : v.toStringAsFixed(d).replaceAll('.', ',');
     String m(double? v) => v == null ? '–' : '${n(v, 0)} m';
     final r = range(c, now: t);
+    final cad = cadence(c, now: t);
     final rows = <(String, String)>[
-      (tr('Czas bez pozycji na żywo'), '${n(r.noPositionSec)} s'),
-      (tr('Brakujące pozycje na żywo (1 Hz)'), '${r.missingLiveSeconds}'),
+      (tr('Czas bez pozycji na żywo (ponad rytm)'), '${n(r.noPositionSec)} s'),
+      (tr('Szacowane brakujące pozycje'), r.missingKnown ? tr('{0} (rytm {1})', [r.missingLiveSeconds, cad.label]) : tr('nie do oceny – rytm nieznany')),
     ];
     switch (kind) {
       case FieldTestKind.bleRange:
@@ -513,9 +697,20 @@ class FieldTest {
         final d = dynamicStats(c, now: t);
         rows.addAll([
           (tr('Droga psa / telefonu'), '${m(d.dogPathM)} / ${m(d.phonePathM)}'),
+          (tr('Dystans treningowy tego testu'), m(d.trainingPathM)),
           (tr('Prędkość maks. / średnia w ruchu'), '${n(d.maxSpeedMs)} / ${n(d.meanMovingSpeedMs)} m/s'),
+          (tr('Prędkość maks. z odcinków ≥ 3 s'), '${n(d.maxSegmentSpeedMs)} m/s'),
           (tr('Największa odległość od telefonu'), m(d.maxFromPhoneM)),
-          (tr('Czas ruchu / postoju'), '${n(d.movingSec, 0)} / ${n(d.stillSec, 0)} s'),
+          (tr('Czas ruchu / postoju / bez danych'), '${n(d.movingSec, 0)} / ${n(d.stillSec, 0)} / ${n(d.unknownSec, 0)} s'),
+        ]);
+      case FieldTestKind.standstill:
+      case FieldTestKind.walk:
+      case FieldTestKind.background:
+        final d = dynamicStats(c, now: t);
+        rows.addAll([
+          (tr('Droga diagnostyczna (bez filtra postoju)'), m(d.dogPathM)),
+          (tr('Dystans treningowy tego testu'), m(d.trainingPathM)),
+          (tr('Czas ruchu / postoju / bez danych'), '${n(d.movingSec, 0)} / ${n(d.stillSec, 0)} / ${n(d.unknownSec, 0)} s'),
         ]);
       case FieldTestKind.distance:
         for (final k in marks.reversed.take(8)) {
@@ -555,8 +750,10 @@ class FieldTest {
   /// Przyrost licznika firmware w oknie testu (null = firmware go nie podaje).
   int? _fwDelta(int? start, int? now) => start == null || now == null ? null : math.max(0, now - start);
 
-  /// Wersja układu CSV (0.27.6: 2 – czasy w UTC, osobne oczekiwanie na pierwszą pozycję).
-  static const csvSchema = 2;
+  /// Wersja układu CSV (0.27.6: 2 – czasy w UTC, osobne oczekiwanie na
+  /// pierwszą pozycję; 0.29.0: 3 – rytm wg źródła zamiast 1 Hz, telemetria LoRa,
+  /// dystans treningowy testu osobno od całej sesji).
+  static const csvSchema = 3;
 
   /// CSV tego testu: opis, podsumowanie, pozycje z okna testu, zdarzenia Bluetooth i liczniki Valkor.
   String csv(CollarLink c, {DateTime? now}) {
@@ -569,7 +766,8 @@ class FieldTest {
       // 0.27.6: wersja schematu, strefa czasowa i zakresy liczników.
       'csv;schemat;$csvSchema',
       'csv;czas;wszystkie znaczniki czasu w UTC (ISO 8601 z Z); strefa telefonu $tz',
-      'csv;zakresy;podsumowanie_testu i liczniki_testu = okno testu (start-koniec); valkor_sesja = od połączenia z trackerem w tej sesji aplikacji; fw_* bez liczniki_testu = od uruchomienia trackera',
+      'csv;zakresy;podsumowanie_testu i liczniki_testu = okno testu (start-koniec); valkor_sesja = od połączenia z trackerem w tej sesji aplikacji; fw_* bez liczniki_testu = od uruchomienia trackera; trening = cala sesja treningowa (nie tylko ten test)',
+      'test;tryb_trackera;${c.setup.name}',
       'test;nazwa;${clean(name)}',
       'test;rodzaj;${kind.code}',
       'test;start_utc;${startedAt.toUtc().toIso8601String()}',
@@ -606,8 +804,10 @@ class FieldTest {
       // (tracker nic nie wysłał, np. brak fixa albo brak zasięgu Bluetooth).
       'liczniki_testu;utracone_pakiety_protokolu;${summary(c, now: t).valkorLost}',
       'liczniki_testu;czas_bez_pozycji_na_zywo_s;${n(r.noPositionSec)}',
-      'liczniki_testu;brakujace_pozycje_na_zywo_1hz;${r.missingLiveSeconds}',
-      'liczniki_testu;przerwy_ponad_2s;${r.gaps.length}',
+      // 0.29.0: wg rytmu źródła (do schematu 2: „brakujace_pozycje_na_zywo_1hz” i „przerwy_ponad_2s”).
+      'liczniki_testu;brakujace_pozycje_szacowane;${r.missingKnown ? r.missingLiveSeconds : 'niedostepne'}',
+      'liczniki_testu;czas_opoznien_ponad_rytm_s;${n(r.delaySec)}',
+      'liczniki_testu;przerwy_ponad_rytm;${r.gaps.length}',
       'liczniki_testu;fw_pomiary_niewyslane_na_zywo;${_fwDelta(_fwSkipped0, _fwEnd(_fwSkipped1, v?.perf?.fixesSkipped)) ?? 'niedostepne'}',
       'liczniki_testu;fw_epoki_gnss_bez_fixa;${_fwDelta(_fwNoFix0, _fwEnd(_fwNoFix1, v?.gnssStats?.epochsNoFix)) ?? 'niedostepne'}',
       ..._fixIdCheck(c, t),
@@ -646,6 +846,11 @@ class FieldTest {
       'trening;przesuniecia_po_przerwie_podejrzane;${TrackRecorder.instance.dogTrack.gapShiftsSuspicious}',
       'trening;przesuniecie_po_przerwie_max_m;${TrackRecorder.instance.dogTrack.gapShiftMaxM.toStringAsFixed(1)}',
       'trening;przebudowy_po_historii;${TrackRecorder.instance.dogTrack.rebuilds}',
+      'test;dystans_treningowy_tego_testu_m;${n(dy.trainingPathM)}',
+      'test;droga_diagnostyczna_bez_filtra_postoju_m;${n(dy.dogPathM)}',
+      'test;postoj_odrzucone_przesuniecia;${dy.stillRejected}',
+      'test;max_predkosc_odcinek_3s_m_s;${n(dy.maxSegmentSpeedMs, 2)}',
+      'test;czas_bez_danych_s;${n(dy.unknownSec)}',
       'dynamiczny;srednia_predkosc_w_ruchu_m_s;${n(dy.meanMovingSpeedMs, 2)}',
       'dynamiczny;max_odleglosc_od_telefonu_m;${n(dy.maxFromPhoneM)}',
       'dynamiczny;czas_ruchu_s;${n(dy.movingSec)}',
