@@ -11,12 +11,14 @@ import '../collar/mesh_proto.dart';
 import '../collar/tracker_driver.dart';
 import '../dogs/dog_profiles.dart';
 import '../gps/phone_location.dart';
+import '../gps/recorder.dart';
 import '../gps/tile_health.dart';
 import '../l10n/l10n.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 import 'field_test_screen.dart';
 import 'firmware_update_screen.dart';
+import 'tracker_cards.dart';
 import 'valkor_track_screen.dart';
 
 void openCollar(BuildContext context) =>
@@ -186,7 +188,8 @@ class _CollarScreenState extends State<CollarScreen> {
       body: ListView(
         padding: EdgeInsets.fromLTRB(16, 0, 16, 32 + MediaQuery.viewPaddingOf(context).bottom),
         children: [
-          _statusCard(),
+          if (!c.paired) _statusCard(),
+          if (c.paired) ..._setupSection(),
           if (c.paired) ...[
             gap12,
             FilledButton.icon(
@@ -201,6 +204,8 @@ class _CollarScreenState extends State<CollarScreen> {
               icon: const Icon(Icons.system_update_rounded),
               label: Text(tr('Aktualizuj firmware obroży')),
             ),
+            const SizedBox(height: 4),
+            _connectionButtons(),
           ],
           if (problem != null) ...[
             gap12,
@@ -397,8 +402,17 @@ class _CollarScreenState extends State<CollarScreen> {
             row(tr('Rzeczywisty odstęp pomiarów'), m == null ? '–' : tr('~{0} s', [m.round()])),
             if (iv != null) row(tr('Odstęp min / śr. / max'), spread(iv)),
             if (c.expectedIntervalSec != null) row(tr('Odstęp wg ustawień trackera'), tr('~{0} s', [c.expectedIntervalSec!.round()])),
+            row(tr('Tryb trackera'), c.setup.label),
+            row(tr('Oczekiwany odstęp pozycji (wg źródła)'), c.cadenceFor(now: now).label),
+            if (!c.direct) ...[
+              row(tr('RSSI LoRa psa'), n?.rssi == null ? tr('niedostępne') : '${n!.rssi} dBm'),
+              row(tr('SNR LoRa psa'), n?.snr == null ? tr('niedostępne') : '${n!.snr!.toStringAsFixed(1).replaceAll('.', ',')} dB'),
+              row(tr('Bateria trackera przy telefonie'), TrackerStatus.receiverBattery(c) == null ? tr('niedostępne') : '${TrackerStatus.receiverBattery(c)}%'),
+            ],
+            row(tr('RSSI Bluetooth telefon–tracker'), d.bleRssi == null ? tr('niedostępne') : '${d.bleRssi} dBm'),
             if (lag != null) row(tr('Opóźnienie pomiar → telefon (min / śr. / max)'), spread(lag)),
-            row(tr('Zgubione pakiety'), d.missingSeq == null ? tr('nieznane – tracker nie numeruje pakietów') : '${d.missingSeq}'),
+            row(tr('Zgubione pakiety'),
+                !c.direct ? tr('niedostępne – LoRa (Meshtastic) nie numeruje pakietów') : (d.missingSeq == null ? tr('nieznane – tracker nie numeruje pakietów') : '${d.missingSeq}')),
             row(tr('Zapytania o pozycję / odpowiedzi'), '${d.requestsSent} / ${d.requestReplies}'),
             row(tr('Odczyty Bluetooth'), '${d.bleReads}'),
             row(tr('Operacje Bluetooth ponowione / nieudane'), '${d.bleRetries} / ${d.bleFailures}'),
@@ -549,7 +563,7 @@ class _CollarScreenState extends State<CollarScreen> {
             Text(
               c.direct
                   ? tr('Telefon jest połączony bezpośrednio z obrożą na psie. Zasięg Bluetooth to zwykle 10–50 m.')
-                  : tr('Telefon jest połączony z urządzeniem w Twojej kieszeni. Pozycje psa przychodzą radiem LoRa.'),
+                  : tr('Telefon jest połączony z trackerem przy telefonie. Pozycje psa przychodzą radiem LoRa – połączenie Bluetooth nie oznacza łączności z obrożą psa.'),
               style: const TextStyle(color: K9.muted, fontSize: 12.5),
             ),
           ],
@@ -578,6 +592,65 @@ class _CollarScreenState extends State<CollarScreen> {
       ),
     );
   }
+
+  /// 0.29.0: przełącznik trybu trackera i karty trackerów.
+  List<Widget> _setupSection() {
+    final recording = TrackRecorder.instance.state != RecState.idle;
+    return [
+      TrackerSetupToggle(
+        value: c.setup,
+        locked: recording,
+        onChanged: (s) async {
+          final err = await c.setSetup(s, recording: recording);
+          if (err != null && mounted) toast(context, err);
+        },
+      ),
+      gap12,
+      TrackerCards(c, now: DateTime.now(), onAssignConnected: c.myNode == null || recording ? null : () => c.chooseDog(c.myNode)),
+      if (c.connected && c.setupNeedsDogPick && c.otherNodes.isEmpty) ...[
+        gap12,
+        K9Card(
+          color: K9.cardHi,
+          child: Text(
+            tr('Nie widzę trackera psa w sieci LoRa. Włącz obrożę i sprawdź, czy oba trackery mają ten sam region (EU_868) i kanał.'),
+            style: const TextStyle(fontSize: 13),
+          ),
+        ),
+      ],
+      if (c.connected) ...[
+        const SizedBox(height: 6),
+        Text(
+          c.direct
+              ? tr('Telefon jest połączony bezpośrednio z obrożą na psie. Zasięg Bluetooth to zwykle 10–50 m.')
+              : tr('Telefon jest połączony z trackerem przy telefonie. Pozycje psa przychodzą radiem LoRa – połączenie Bluetooth nie oznacza łączności z obrożą psa.'),
+          style: const TextStyle(color: K9.muted, fontSize: 12.5),
+        ),
+      ],
+    ];
+  }
+
+  /// Połącz / Rozłącz / Zapomnij urządzenie (pod przyciskami, jak na grafice).
+  Widget _connectionButtons() => Wrap(alignment: WrapAlignment.center, spacing: 8, children: [
+        if (c.state == CollarState.off)
+          TextButton(
+            onPressed: () async {
+              final err = await c.prepare();
+              if (!mounted) return;
+              if (err != null) return setState(() => problem = err);
+              await c.connect(c.deviceId!, name: c.deviceName);
+            },
+            child: Text(tr('Połącz'), style: const TextStyle(fontWeight: FontWeight.w700)),
+          ),
+        if (c.state != CollarState.off)
+          TextButton(
+            onPressed: () => c.disconnect(),
+            child: Text(tr('Rozłącz'), style: const TextStyle(color: K9.red, fontSize: 16)),
+          ),
+        TextButton(
+          onPressed: () => c.disconnect(forget: true),
+          child: Text(tr('Zapomnij urządzenie'), style: const TextStyle(color: K9.red)),
+        ),
+      ]);
 
   Widget _scanSection() {
     final list = found.values.toList()..sort((a, b) => (b.rssi ?? -200).compareTo(a.rssi ?? -200));

@@ -16,6 +16,8 @@ import 'gps/online_services.dart';
 import 'heat/heat_store.dart';
 import 'modules/module_store.dart';
 import 'notifications.dart';
+import 'gps/recorder.dart';
+import 'screens/gps_screen.dart' show openGpsWith;
 import 'nutrition/nutrition_store.dart';
 import 'screens/onboarding.dart';
 import 'screens/recovery.dart';
@@ -59,6 +61,15 @@ Future<void> main() async {
   await GalleryStore.instance.load();
   await BreedingStore.instance.load();
   await GuideStore.instance.load();
+  // 0.29.0: karta aktywnego treningu – dotknięcie otwiera trening, przyciski Pauza / Wznów.
+  Notifications.onOpenTraining = () {
+    final nav = appNavigator.currentState;
+    if (nav != null && TrackRecorder.instance.state != RecState.idle) unawaited(openGpsWith(nav));
+  };
+  Notifications.onTrainingAction = (a) {
+    if (a == Notifications.actionPause) TrackRecorder.instance.pause();
+    if (a == Notifications.actionResume) TrackRecorder.instance.resume();
+  };
   runApp(const K9CoachApp());
   // Pliki po starszych wersjach bez właściciela (raz na uruchomienie, w tle).
   unawaited(DogProfiles.instance.sweepOrphanFiles().catchError((Object e) {
@@ -68,6 +79,9 @@ Future<void> main() async {
   unawaited(DogAlerts.instance.load()); // alarmy Valkor Track (bez sieci)
   Billing.instance.init(); // w tle – nie blokuje startu aplikacji
 }
+
+/// Nawigator aplikacji (otwarcie treningu z powiadomienia).
+final appNavigator = GlobalKey<NavigatorState>();
 
 class K9CoachApp extends StatelessWidget {
   const K9CoachApp({super.key});
@@ -81,6 +95,7 @@ class K9CoachApp extends StatelessWidget {
         key: ValueKey(L10n.instance.code),
         title: 'Valkor Coach',
         scaffoldMessengerKey: appMessenger,
+        navigatorKey: appNavigator,
         debugShowCheckedModeBanner: false,
         theme: K9.theme(),
         darkTheme: K9.theme(),

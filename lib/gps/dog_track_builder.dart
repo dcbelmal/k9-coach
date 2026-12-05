@@ -67,6 +67,22 @@ class DogTrackBuilder {
   double gapSec;
   DogTrackBuilder({this.gapSec = 90});
 
+  /// 0.29.0: nominalny odstęp pomiarów (s) – 1 Hz (Valkor SPORT) albo ~5 s
+  /// (LoRa). Progi liczone w pomiarach ([stillAfter], [stillConfirmWeak])
+  /// dotyczą 1 Hz; przy rzadszych pomiarach przeliczamy je na ten sam czas
+  /// (co najmniej 3 pomiary). Do 0.28.x postój przy LoRa włączał się dopiero
+  /// po 10 pomiarach ≈ 50 s, a powolny ruch po postoju wymagał ≥ 25 s.
+  double nominalIntervalSec = 1;
+
+  int _scaled(int n1Hz) {
+    final e = nominalIntervalSec;
+    if (e <= 1.5) return n1Hz;
+    return math.max(3, (n1Hz / e).ceil());
+  }
+
+  int get _stillAfterN => _scaled(stillAfter);
+  int get _confirmWeakN => _scaled(stillConfirmWeak);
+
   final List<DogSample> samples = [];
   final Set<int> _times = {};
 
@@ -125,7 +141,7 @@ class DogTrackBuilder {
   final List<DogSample> _moveCand = []; // przesunięcie w postoju – czeka na potwierdzenie
 
   /// Pies (tracker) w stanie postoju.
-  bool get still => _still >= stillAfter;
+  bool get still => _still >= _stillAfterN;
 
   void clear() {
     samples.clear();
@@ -260,7 +276,7 @@ class DogTrackBuilder {
     // (H4: ~38 m po restarcie GNSS, gdy pozycja „dochodziła” do miejsca postoju).
     // Rzeczywisty ruch po przerwie potwierdza prędkość odbiornika albo seria pomiarów.
     final wasStill = still;
-    _still = wasStill ? stillAfter : 0;
+    _still = wasStill ? _stillAfterN : 0;
     _moveCand.clear();
     _jumpCand = null;
     _prev = s;
@@ -275,7 +291,7 @@ class DogTrackBuilder {
     if (_isDrift(s, d)) {
       _still++;
       // Tracker sam potwierdza postój (3 pomiary < 0,3 m/s w promieniu 8 m).
-      if (s.trackerStill == true && _still < stillAfter) _still = stillAfter;
+      if (s.trackerStill == true && _still < _stillAfterN) _still = _stillAfterN;
       _moveCand.clear();
       return;
     }
@@ -340,7 +356,7 @@ class DogTrackBuilder {
     final first = _moveCand.first;
     final span = s.at.difference(first.at).inMilliseconds / 1000;
     final weakAny = _moveCand.any((c) => c.weak);
-    if (n < (weakAny ? 2 * stillConfirmWeak : stillConfirmWeak) || span < 4) return false;
+    if (n < (weakAny ? 2 * _confirmWeakN : _confirmWeakN) || span < 4) return false;
     final r = math.max(FixFilter.minMoveM, s.accuracyM ?? 8) * (s.weak ? 2 : 1);
     if (d < 2 * r) return false;
     final a = _anchor!.ll;

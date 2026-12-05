@@ -59,6 +59,20 @@ class FreshnessLimits {
   factory FreshnessLimits.mesh(double liveLimitSec) =>
       FreshnessLimits(liveLimitSec, liveLimitSec, double.infinity, double.infinity);
 
+  /// 0.29.0: Meshtastic z pozycją częściej niż co tyle sekund (LoRa co ~5 s)
+  /// dostaje progi zależne od rytmu zamiast stałych 45 s.
+  static const fastMeshMaxSec = 15.0;
+
+  /// Szybka LoRa / Meshtastic z rytmem [intervalSec]: aktualna do 2,5 odstępu
+  /// (co najmniej 8 s), opóźniona do 4 odstępów (12 s), potem nieaktualna;
+  /// wyraźne ostrzeżenie po 12 odstępach (co najmniej 30 s). LoRa 5 s →
+  /// 12,5 / 20 / 60 s.
+  factory FreshnessLimits.fastMesh(double intervalSec) {
+    final e = intervalSec;
+    double atLeast(double a, double b) => a > b ? a : b;
+    return FreshnessLimits(atLeast(2.5 * e, 8), atLeast(4 * e, 12), atLeast(12 * e, 30), double.infinity);
+  }
+
   Freshness classify(double ageSec) {
     if (ageSec <= liveSec) return Freshness.live;
     if (ageSec <= delayedSec) return Freshness.delayed;

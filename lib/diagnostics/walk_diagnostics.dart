@@ -10,13 +10,13 @@
 // Identyfikator trackera jest anonimowy (skrót numeru węzła), bez nazwy,
 // adresu Bluetooth i pozycji domu.
 import '../app_version.dart';
-import '../collar/app_state.dart';
 import '../collar/collar_link.dart';
 import '../gps/dog_stats.dart';
 import '../gps/phone_location.dart';
 import '../gps/recorder.dart';
 import '../gps/tile_health.dart';
 import '../gps/track.dart';
+import '../notifications.dart';
 
 class WalkDiagnostics {
   static const schema = 1;
@@ -46,6 +46,14 @@ class WalkDiagnostics {
     final b = TrackRecorder.instance.dogTrack;
     String n(num? x, [int f = 1]) => x == null ? '' : x.toStringAsFixed(f);
     String kmh(double? ms) => ms == null ? '' : (ms * 3.6).toStringAsFixed(1);
+    final cad = c.cadenceFor();
+    final live = [
+      for (final e in c.diag.log)
+        if (!e.historical && (e.verdict == 'ok' || e.verdict == 'postoj') && !e.receivedAt.isBefore(startedAt) && !e.receivedAt.isAfter(endedAt)) e
+    ];
+    final cr = CadenceReport.of(cad, [for (final e in live) if (e.rxIntervalSec != null) e.rxIntervalSec!]);
+    final lora = [for (final e in live) if (e.loraRssi != null) e];
+    double? mean(List<double> x) => x.isEmpty ? null : x.reduce((a, b) => a + b) / x.length;
     final header = <String>[
       'valkor_analytics;schemat;$schema',
       'valkor_analytics;wysylka;brak (dane tylko w telefonie)',
@@ -76,6 +84,19 @@ class WalkDiagnostics {
       'pies;przebudowy_po_historii;${b.rebuilds}',
       'pies;statystyki_wiarygodne;${st.reliable ? 1 : 0}',
       'pies;statystyki_uwagi;${st.issues.map((e) => e.name).join(',')}',
+      // 0.29.0: tryb trackera, rytm wg źródła i telemetria LoRa (tylko pakiety radiowe).
+      'lacze;tryb_trackera;${c.setup.name}',
+      'lacze;sciezka_pozycji;${cad.path.csv}',
+      'lacze;oczekiwany_odstep_s;${n(cad.expectedSec, 2)}',
+      'lacze;oczekiwany_odstep_podstawa;${cad.basis.csv}',
+      'lacze;odstepy_zgodne_opoznione_przerwy;${cr.onTime};${cr.delayed};${cr.gaps}',
+      'lacze;brakujace_pozycje_szacowane;${cr.missedEstimate ?? 'niedostepne'}',
+      'lacze;utracone_pakiety;${cad.path.numbered ? (v?.stats.lost ?? '') : 'niedostepne (LoRa/Meshtastic nie numeruje pakietow)'}',
+      'lora;rssi_sredni_dbm;${n(mean([for (final e in lora) e.loraRssi!.toDouble()]))}',
+      'lora;snr_sredni_db;${n(mean([for (final e in lora) if (e.snr != null) e.snr!]), 2)}',
+      'lora;pakiety_z_rssi;${lora.length}',
+      'powiadomienie;wariant_karty;${Notifications.instance.lastCardMode}',
+      'tracker_przy_telefonie;bateria_proc;${c.direct ? '' : (TrackerStatus.receiverBattery(c) ?? '')}',
       '',
     ];
     final extra = [

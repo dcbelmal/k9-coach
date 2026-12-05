@@ -9,7 +9,6 @@ import 'package:latlong2/latlong.dart';
 
 import '../collar/collar_link.dart';
 import '../collar/tracker_driver.dart';
-import '../collar/fix_filter.dart' show FixSource;
 import 'dog_track_builder.dart';
 import '../dogs/dog_profiles.dart';
 import '../models.dart';
@@ -392,9 +391,18 @@ class TrackRecorder extends ChangeNotifier {
     final st = startedAt;
     if (st != null && f.fixAt.isBefore(st)) return;
     if (!f.historical) dogLast = f;
-    dogTrack.gapSec = f.source == FixSource.meshtastic
-        ? dogGapSec.toDouble()
-        : CollarLink.instance.valkorLimits.trackGapSec;
+    // 0.29.0: LoRa / Meshtastic – próg przerwy i progi postoju wg zmierzonego
+    // rytmu (LoRa co ~5 s: 15 s zamiast 90 s; przez 90 s przerwy dystans
+    // łączył się linią prostą). Rytm nieznany – jak dotąd [dogGapSec].
+    if (f.source == FixSource.meshtastic) {
+      final cad = CollarLink.instance.cadenceFor(source: f.source);
+      final e = cad.expectedSec;
+      dogTrack.gapSec = e == null || e >= 30 ? dogGapSec.toDouble() : math.max(15.0, cad.gapMinSec);
+      dogTrack.nominalIntervalSec = e ?? 1;
+    } else {
+      dogTrack.gapSec = CollarLink.instance.valkorLimits.trackGapSec;
+      dogTrack.nominalIntervalSec = CollarLink.instance.valkor?.periodSec?.toDouble() ?? 1;
+    }
     final live = !f.historical;
     // Pomiar na żywo w czasie pauzy: bez punktu (i przerwa w odcinku).
     final t = live && state != RecState.running ? null : secondsAt(f.fixAt);
@@ -427,7 +435,15 @@ class TrackRecorder extends ChangeNotifier {
     }
   }
 
+  DateTime? _notifAt;
+
   void _tick() {
+    // Pauza: czas stoi, ale stan łączności i wiek pozycji na karcie – odświeżamy.
+    if (state == RecState.paused) {
+      final at = _notifAt;
+      if (at == null || DateTime.now().difference(at).inSeconds >= notifEverySec) _updateNotification();
+      return;
+    }
     if (state != RecState.running) return;
     if (targetMin > 0 && !targetTimeDone && seconds >= targetMin * 60) {
       targetTimeDone = true;
@@ -439,7 +455,7 @@ class TrackRecorder extends ChangeNotifier {
     if (currentSpeedKmh != null && (sa == null || DateTime.now().difference(sa).inSeconds > speedMaxAgeSec)) {
       currentSpeedKmh = null;
     }
-    if (seconds - _lastNotif >= 10) _updateNotification();
+    if (seconds - _lastNotif >= notifEverySec) _updateNotification();
     if (seconds - _lastDraftT >= draftEverySec) unawaited(_saveDraft());
     if (waterEveryMin > 0) {
       final n = seconds ~/ (waterEveryMin * 60);
@@ -540,20 +556,137 @@ class TrackRecorder extends ChangeNotifier {
   }
 
   /// Stałe powiadomienie: widać je na ekranie blokady i w pasku.
+  /// Karta aktywnego treningu (powiadomienie, także na ekranie blokady).
+  /// 0.29.0: imię psa, rodzaj aktywności, czas, dystans, łączność Bluetooth /
+  /// LoRa, GPS psa, bateria trackera psa i wiek ostatniej pozycji; odświeżana
+  /// co [notifEverySec] s. Pojawia się po starcie, znika po zakończeniu
+  /// ([stop]); dotknięcie otwiera trening.
+  static const notifEverySec = 5;
+
   void _updateNotification() {
     _lastNotif = seconds.floor();
+    _notifAt = DateTime.now();
+    final c = live(DateTime.now());
+    Notifications.instance.showLive(
+      title: c.title,
+      body: c.body,
+      htmlBig: c.html,
+      card: c.card,
+      paused: state == RecState.paused,
+      chronoBase: state == RecState.paused ? null : DateTime.now().subtract(Duration(milliseconds: _watch.elapsedMilliseconds)),
+    );
+  }
+
+  /// Treść karty aktywnego treningu (osobno – do testów).
+  @visibleForTesting
+  LiveCard live(DateTime now) {
     final paused = state == RecState.paused;
-    final parts = <String>[
-      if (useGps) tr('{0} km', [fmtKm(meters / 1000)]),
+    final dogName = dogId == null ? null : DogProfiles.instance.peek(dogId!)?.name;
+    final activity = discipline.label;
+    final dogPart = (dogName == null || dogName.isEmpty) ? '' : ' · $dogName';
+    final title = paused ? '${tr('Pauza – {0}', [activity])}$dogPart' : '${tr('{0} trwa', [activity])}$dogPart';
+    final sec = seconds.round();
+    final hh = sec ~/ 3600, mm = (sec % 3600) ~/ 60, ss = sec % 60;
+    final time = hh > 0 ? '$hh:${mm.toString().padLeft(2, '0')}:${ss.toString().padLeft(2, '0')}' : '${mm.toString().padLeft(2, '0')}:${ss.toString().padLeft(2, '0')}';
+    final dist = <String>[
+      if (useGps) tr('Dystans {0} km', [fmtKm(meters / 1000)]),
       if (useGps && meters >= 20) tr('tempo {0}/km', [_paceText(avgPace)]),
       if (targetMin > 0) targetTimeDone ? tr('cel {0} min ✓', [targetMin]) : tr('cel {0} min', [targetMin]),
     ];
-    Notifications.instance.showLive(
-      title: paused ? tr('Pauza – {0}', [discipline.label]) : tr('Trening trwa – {0}', [discipline.label]),
-      body: parts.isEmpty ? tr('Stuknij, aby wrócić do treningu') : parts.join(' · '),
-      chronoBase: paused ? null : DateTime.now().subtract(Duration(milliseconds: _watch.elapsedMilliseconds)),
-    );
+    // Tracker psa: źródło ustalone na starcie treningu (nie zmienia się w trakcie).
+    final col = CollarLink.instance;
+    final hasTracker = dogNode != null && col.paired;
+    String? linkLine, trackerLine;
+    String dot(IndicatorLevel l) => switch (l) {
+          IndicatorLevel.ok => '#34C759',
+          IndicatorLevel.warn => '#FFC53D',
+          IndicatorLevel.bad => '#FF453A',
+          IndicatorLevel.na => '#9A9AA1',
+        };
+    String esc(String v) => v.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+    var htmlLink = '';
+    if (hasTracker) {
+      final link = TrackerStatus.link(col, now: now);
+      final gps = TrackerStatus.gps(col, now: now);
+      final bt = dogNode != col.myNode ? tr('LoRa') : tr('Bluetooth');
+      final bat = col.nodes[dogNode]?.battery;
+      final age = dogLast == null ? null : now.difference(dogLast!.fixAt).inSeconds;
+      linkLine = '${tr('GPS')}: ${gps.text} · $bt: ${link.text}';
+      trackerLine = [
+        if (dogMeters > 0) tr('pies {0} km', [fmtKm(dogMeters / 1000)]),
+        bat == null ? tr('bateria trackera: brak danych') : tr('bateria trackera {0}%', [bat]),
+        age == null ? tr('brak pozycji psa') : tr('pozycja {0} s temu', [age < 0 ? 0 : age]),
+      ].join(' · ');
+      htmlLink = '${esc(dogName ?? '')}${dogName == null ? '' : ' · '}'
+          '<font color="${dot(gps.level)}">●</font> ${tr('GPS')} · <font color="${dot(link.level)}">●</font> $bt<br>'
+          '${esc(trackerLine)}';
+    }
+    final distText = dist.isEmpty ? tr('Stuknij, aby wrócić do treningu') : dist.join(' · ');
+    final body = [if (paused) tr('Czas {0}', [time]), distText, ?linkLine].join(' · ');
+    final html = [
+      '${paused ? '${tr('Czas {0}', [time])} · ' : ''}<b>${esc(distText)}</b>',
+      if (htmlLink.isNotEmpty) htmlLink,
+    ].join('<br>');
+    // 0.29.1: dane karty natywnej (Live Update / własny widok / standard).
+    // Wartości z tych samych pól co ekran treningu (meters, dogMeters, avgPace);
+    // zmienia się tylko zapis: poniżej 1 km w metrach, tempo „—” przy zerowym.
+    final userDist = notifDistance(meters);
+    final dogDist = hasTracker ? notifDistance(dogMeters) : null;
+    final paceText = notifPace(avgPace);
+    String? shortInfo;
+    StatusLine? gpsS, linkS;
+    String? linkName;
+    if (hasTracker) {
+      gpsS = TrackerStatus.gps(col, now: now);
+      linkS = TrackerStatus.link(col, now: now);
+      linkName = dogNode != col.myNode ? tr('LoRa') : tr('Bluetooth');
+      final bat = col.nodes[dogNode]?.battery;
+      final age = dogLast == null ? null : now.difference(dogLast!.fixAt).inSeconds;
+      shortInfo = [
+        if (bat != null) bat > 100 ? tr('kabel') : '$bat%',
+        age == null ? tr('brak pozycji') : tr('{0} s temu', [age < 0 ? 0 : age]),
+      ].join(' · ');
+    }
+    String lv(IndicatorLevel l) => l.name;
+    final distLine = [
+      if (useGps) '${tr('Ty')} $userDist',
+      if (dogDist != null) '${tr('Pies')} $dogDist',
+      if (useGps) '${tr('Tempo')} $paceText',
+    ].join(' · ');
+    final stateText = paused ? tr('Pauza – {0}', [activity]) : tr('{0} trwa', [activity]);
+    final card = <String, Object?>{
+      'state': stateText,
+      'title': paused ? '$stateText · $time' : stateText,
+      'text': distLine.isEmpty ? tr('Stuknij, aby wrócić do treningu') : distLine,
+      'distLine': distLine.isEmpty ? tr('Stuknij, aby wrócić do treningu') : distLine,
+      'paused': paused,
+      'elapsedMs': _watch.elapsedMilliseconds,
+      'timeLabel': tr('Czas aktywności'),
+      'timeText': time,
+      'userLabel': tr('Ty'),
+      'user': useGps ? userDist : '—',
+      'dogLabel': tr('Pies'),
+      'dog': dogDist,
+      'paceLabel': tr('Tempo'),
+      'pace': useGps ? (paceText == '—' ? '—' : '$paceText /km') : '—',
+      'dogName': hasTracker && dogName != null && dogName.isNotEmpty ? dogName : null,
+      'gpsLabel': tr('GPS'),
+      'gpsLevel': gpsS == null ? null : lv(gpsS.level),
+      'link': linkName,
+      'linkLevel': linkS == null ? null : lv(linkS.level),
+      'short': shortInfo,
+      'pauseLabel': tr('Pauza'),
+      'resumeLabel': tr('Wznów'),
+      'chipPaused': tr('Pauza'),
+    };
+    return LiveCard(title, body, html, trackerLine: trackerLine, linkLine: linkLine, card: card);
   }
+
+  /// Dystans na karcie: poniżej 1 km w metrach („640 m”), potem „1,2 km”.
+  static String notifDistance(double m) => m < 1000 ? '${m < 0 ? 0 : m.round()} m' : '${fmtKm(m / 1000)} km';
+
+  /// Tempo na karcie: jak na ekranie treningu, przy zerowym dystansie „—”.
+  static String notifPace(double secPerKm) => secPerKm <= 0 ? '—' : fmtPace(secPerKm);
 
   String _paceText(double secPerKm) {
     if (secPerKm <= 0 || secPerKm > 3600) return '–';
@@ -587,4 +720,13 @@ class _Span {
   final double t;
   DateTime? end;
   _Span(this.wall, this.t);
+}
+
+
+/// Treść karty aktywnego treningu (powiadomienie / ekran blokady).
+class LiveCard {
+  final String title, body, html;
+  final String? trackerLine, linkLine;
+  final Map<String, Object?> card;
+  const LiveCard(this.title, this.body, this.html, {this.trackerLine, this.linkLine, this.card = const {}});
 }
