@@ -4,7 +4,7 @@ import 'package:latlong2/latlong.dart';
 
 import 'track.dart';
 
-const _d = Distance();
+const _d = Distance(roundResult: false);
 
 /// Najwyższa wiarygodna prędkość psa (m/s) – jak w filtrze pomiarów.
 const _maxSpeed = 18.0;

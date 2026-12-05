@@ -165,6 +165,9 @@ class DistanceView {
   static const maxShownUncertaintyM = 25.0;
 
   /// Odległość do psa [dogId] w chwili [now].
+  /// Histereza „w pobliżu” dla każdego psa (0.27.6).
+  static final Map<String, NearbyLatch> nearbyLatches = {};
+
   static DistanceView of(CollarLink c, String dogId, {required DateTime now}) {
     final link = c.status(now: now, dogId: dogId);
     final node = c.nodeOf(dogId);
@@ -203,7 +206,15 @@ class DistanceView {
       final dogWeak = dogQ == GnssState.weak || dogQ == GnssState.noSignal;
       // Pies w pobliżu: odległość w granicach błędu obu GPS (niepewność ≤ 12 m)
       // albo GPS mówi „blisko w granicach 2σ” i Bluetooth to potwierdza.
-      if (!dogWeak && !phoneWeak && (dd.withinError || (bleNear && u <= 2 * DogDistance.nearbyMaxUncertaintyM))) {
+      // Histereza (0.27.6) tylko dla oceny z GPS; potwierdzenie z Bluetooth – bez podtrzymania.
+      final ok = !dogWeak && !phoneWeak;
+      final bleEnter = ok && bleNear && u <= 2 * DogDistance.nearbyMaxUncertaintyM;
+      final latch = nearbyLatches.putIfAbsent(dogId, NearbyLatch.new);
+      final gpsNear = ok
+          ? latch.update(enter: dd.withinError, m: m, radiusM: dd.nearbyRadiusM ?? DogDistance.nearbyMinM, uncertaintyM: u, now: now)
+          : (latch..reset()).on;
+      final near = gpsNear || bleEnter;
+      if (near) {
         return DistanceView(DistanceState.nearby, m: m, uncertaintyM: u, dd: dd, bleNear: bleNear);
       }
       if (dogWeak || phoneWeak) {
@@ -231,7 +242,7 @@ class DistanceView {
                   ? tr('pozycja telefonu nieaktualna ({0} s)', [phoneAge.round()])
                   : tr('telefon: {0}', [PhoneLocation.instance.trust.why ?? '']));
     }
-    final m = const Distance()(me.best, dogLl);
+    final m = const Distance(roundResult: false)(me.best, dogLl);
     final phoneAcc = me.filteredAccM ?? me.accuracyM ?? DogDistance.unknownPhoneAccM;
     final dogAcc = node?.displayAccM ?? DogDistance.unknownDogAccM;
     return DistanceView(DistanceState.lastKnown,

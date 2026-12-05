@@ -82,6 +82,9 @@ class CollarFix {
   /// Korekta pozycji (skok niewytłumaczalny ruchem): nie łączyć z poprzednim punktem trasy.
   final bool correction;
 
+  /// 0.27.6: flaga postoju z trackera Valkor (null = brak, np. Meshtastic).
+  final bool? trackerStill;
+
   const CollarFix(this.node, this.lat, this.lng, this.fixAt,
       {DateTime? receivedAt,
       this.speedMs,
@@ -100,7 +103,8 @@ class CollarFix {
       this.fixId,
       this.sigmaM,
       this.gnssState,
-      this.correction = false})
+      this.correction = false,
+      this.trackerStill})
       : receivedAt = receivedAt ?? fixAt;
 
   /// Niepewność do obliczeń: realistyczna, a bez oceny – deklarowana.
@@ -130,7 +134,8 @@ class CollarFix {
       fixId: fixId,
       sigmaM: a?.sigmaM ?? sigmaM,
       gnssState: a?.state ?? gnssState,
-      correction: a?.correction ?? correction);
+      correction: a?.correction ?? correction,
+      trackerStill: trackerStill);
 
   /// Opóźnienie pomiaru (s) w chwili odbioru.
   double get lagSec => receivedAt.difference(fixAt).inMilliseconds / 1000;
@@ -181,7 +186,7 @@ class FixVerdict {
   bool get accepted => fix != null;
 }
 
-const _dist = Distance();
+const _dist = Distance(roundResult: false);
 
 /// Sprawdzanie pomiarów GPS z jednego trackera.
 ///
@@ -366,7 +371,8 @@ class FixFilter {
         historical: historical,
         rawFixAt: t,
         source: source,
-        fixId: p.fixId);
+        fixId: p.fixId,
+        trackerStill: source == FixSource.meshtastic ? null : p.stationary);
     _last = fix;
     if (moved) _lastMoved = fix;
     return FixVerdict.ok(fix);
@@ -600,7 +606,8 @@ class FixLogEntry {
 
   String toCsv() {
     String n(num? v, [int digits = 1]) => v == null ? '' : (v is int ? '$v' : v.toStringAsFixed(digits));
-    String d(DateTime? t) => t?.toIso8601String() ?? '';
+    // 0.27.6 (schemat CSV 2): czasy w UTC – jednoznacznie przy porównaniu z firmware.
+    String d(DateTime? t) => t?.toUtc().toIso8601String() ?? '';
     return [
       d(receivedAt),
       d(fixAt),

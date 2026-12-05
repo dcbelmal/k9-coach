@@ -293,7 +293,7 @@ class _DogReplayCardState extends State<DogReplayCard> {
     final me = positionAt(tr0.segments, t);
     final dog = positionAt(tr0.dogSegments, t, maxGapSec: 60);
     final all = [...tr0.points.map((p) => p.ll), ...tr0.dog.map((p) => p.ll)];
-    final d = me == null || dog == null ? null : const Distance()(me, dog);
+    final d = me == null || dog == null ? null : const Distance(roundResult: false)(me, dog);
     return K9Card(
       padding: const EdgeInsets.all(10),
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [

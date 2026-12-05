@@ -167,7 +167,7 @@ class GnssQuality {
     final c = LatLng(lat / _still.length, lng / _still.length);
     var ss = 0.0;
     for (final p in _still) {
-      final d = const Distance()(c, p);
+      final d = const Distance(roundResult: false)(c, p);
       ss += d * d;
     }
     return math.sqrt(ss / _still.length);
@@ -207,15 +207,25 @@ class GnssQuality {
   /// Ocena pomiaru. [detail] – surowe dane odbiornika (firmware 0.1.2) dla
   /// tego albo poprzedniego pomiaru (GST zmienia się powoli).
   GnssAssessment add(LatLng ll, DateTime at,
-      {double? accuracyM, double? hdop, int? sats, double? speedMs, ValkorFixDetail? detail, bool accFromHdop = true}) {
+      {double? accuracyM,
+      double? hdop,
+      int? sats,
+      double? speedMs,
+      ValkorFixDetail? detail,
+      bool accFromHdop = true,
+      bool continuous = false}) {
     final prev = _last, prevAt = _lastAt;
     final gap = prevAt == null ? null : at.difference(prevAt).inMilliseconds / 1000;
-    final jump = prev == null ? null : const Distance()(prev, ll);
+    final jump = prev == null ? null : const Distance(roundResult: false)(prev, ll);
     String? change;
 
     // Odzyskanie sygnału: pierwszy pomiar po przerwie (albo w ogóle).
+    // 0.27.6: przerwa w danych (Bluetooth) przy potwierdzonym ciągłym fixie
+    // trackera ([continuous]) to nie odzyskanie sygnału – bez powiększania
+    // niepewności i bez ponownej stabilizacji (H5–H8).
     final wasLost = state == GnssState.noSignal || state == GnssState.searching;
-    if (prev == null || gap == null || gap >= recoveryGapSec || wasLost) {
+    final linkGapOnly = continuous && !wasLost && prev != null && gap != null;
+    if (!linkGapOnly && (prev == null || gap == null || gap >= recoveryGapSec || wasLost)) {
       _recoveryAt = at;
       _good = 0;
       recoveries++;
@@ -224,7 +234,7 @@ class GnssQuality {
 
     // Korekta: przesunięcie niewytłumaczalne prędkością i czasem.
     var correction = false;
-    if (prev != null && gap != null && gap > 0 && gap < recoveryGapSec) {
+    if (prev != null && gap != null && gap > 0 && (gap < recoveryGapSec || linkGapOnly)) {
       final v = math.max(speedMs ?? 0, _lastSpeed ?? 0);
       final allowed = (v + 5) * math.max(gap, 1) + 20;
       if (jump! > allowed) {
@@ -313,7 +323,9 @@ class GnssQuality {
   }
 
   /// Opis stanu do interfejsu (null = wiarygodna).
-  String? get why => switch (state) {
+  String? get why => stateText(state);
+
+  static String? stateText(GnssState state) => switch (state) {
         GnssState.reliable => null,
         GnssState.weak => tr('Niska dokładność lokalizacji'),
         GnssState.suspect => tr('Podejrzana pozycja GPS'),

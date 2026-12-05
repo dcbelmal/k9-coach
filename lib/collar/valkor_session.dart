@@ -1,6 +1,7 @@
 // Stan połączenia z trackerem z firmware Valkor Track (bezpośredni kanał GPS
 // przez Bluetooth). Tworzony, gdy po połączeniu urządzenie ma usługę Valkor;
 // bez niej aplikacja działa jak dotąd, tylko przez protokół Meshtastic.
+import 'history_coverage.dart';
 import 'battery_track.dart';
 import '../l10n/l10n.dart';
 import 'mesh_proto.dart';
@@ -105,16 +106,39 @@ class ValkorSession {
   /// Przyczyny odrzucenia pozycji historycznych (nazwa → liczba).
   final Map<String, int> historyRejectReasons = {};
 
-  /// Pobieranie historii: stan, ile tracker zapowiedział (Ack, 255 = 255 lub
-  /// więcej), ile przyszło w tym pobraniu, ostatni pakiet, koniec.
+  /// Pobieranie historii: stan, ile tracker zapowiedział, ile przyszło w tym
+  /// pobraniu, ostatni pakiet, koniec.
+  ///
+  /// 0.27.6: Ack na SyncHistory ma licznik 1-bajtowy (255 = „255 lub więcej”),
+  /// a tracker trzyma do 1800 pozycji. Dokładną liczbę (u16) podaje pakiet
+  /// HistorySync (protokół 1.3, pole `announced`) – gdy przyjdzie dla tego
+  /// pobrania, zastępuje wartość z Ack. [historyExpectedExact] = false, gdy
+  /// znamy tylko dolną granicę 255 z Ack.
   HistorySync historySync = HistorySync.idle;
   int? historyExpected;
+  bool historyExpectedExact = false;
+
+  /// Skąd jest [historyExpected]: 'fw' (HistorySync), 'ack' (Ack < 255),
+  /// 'ack_min' (Ack = 255, tylko dolna granica), '' (brak).
+  String historyExpectedSource = '';
+
+  /// Identyfikator pobrania w trackerze (HistorySync.syncId) dla bieżącej
+  /// prośby; null = jeszcze nie rozpoznany.
+  int? historySyncIdThis;
+  int? _syncIdBeforeRequest;
+  bool _awaitSyncId = false;
+  static const ackCountSaturated = 255;
   int historyReceivedThisSync = 0;
   DateTime? historyLastAt, historyDoneAt;
   int historySyncs = 0;
 
+  /// 0.27.6: przerwy w łączności i ich pokrycie historią (odzyskany
+  /// i nieodzyskany zakres, nadpisanie, procent).
+  final historyCoverage = HistoryCoverage();
+
   void noteLive(DateTime? fixTime) {
     if (fixTime == null) return;
+    historyCoverage.onLive(fixTime);
     final ms = fixTime.millisecondsSinceEpoch;
     if (liveSeen.add(ms)) {
       _liveOrder.add(ms);
@@ -135,6 +159,11 @@ class ValkorSession {
     historyLastRequestAt = t;
     historySync = HistorySync.requested;
     historyExpected = null;
+    historyExpectedExact = false;
+    historyExpectedSource = '';
+    historySyncIdThis = null;
+    _syncIdBeforeRequest = historySyncFw?.syncId;
+    _awaitSyncId = false;
     historyReceivedThisSync = 0;
     historyLastAt = null;
     historyRetryThisSync = 0;
@@ -183,7 +212,28 @@ class ValkorSession {
     historyAckedTotal += n;
   }
 
+  /// Czy pakiet HistorySync dotyczy bieżącej prośby o historię. Tracker wysyła
+  /// go zaraz po Ack na SyncHistory (ta sama kolejka powiadomień), więc pierwszy
+  /// pakiet po Ack ma nowy syncId. Bez Ack (zgubiony) – nowy syncId inny niż
+  /// przed prośbą (0 = tracker po restarcie, jeszcze bez pobrania).
+  bool _belongsToThisSync(ValkorHistorySync s) {
+    if (historySync == HistorySync.idle || historySync == HistorySync.failed) return false;
+    if (historySyncIdThis != null) return s.syncId == historySyncIdThis;
+    if (s.syncId == 0) return false;
+    if (_awaitSyncId) return true;
+    final before = _syncIdBeforeRequest;
+    return before != null && s.syncId != before && s.state == ValkorHistorySync.sending;
+  }
+
   void onHistorySyncPacket(ValkorHistorySync s, DateTime t) {
+    if (_belongsToThisSync(s)) {
+      historyCoverage.onOverwritten(s.overwrittenSinceSync);
+      historySyncIdThis = s.syncId;
+      _awaitSyncId = false;
+      historyExpected = s.announced;
+      historyExpectedExact = true;
+      historyExpectedSource = 'fw';
+    }
     historySyncFw = s;
     historySyncFwAt = t;
     if (s.finished && (historySync == HistorySync.requested || historySync == HistorySync.receiving)) {
@@ -201,7 +251,13 @@ class ValkorSession {
   bool get supportsHistoryAck => ((info?.capabilities ?? 0) & ValkorCap.historyAck) != 0;
 
   void onHistoryAck(int count, DateTime t) {
-    historyExpected = count;
+    // Dokładna liczba z HistorySync tego pobrania ma pierwszeństwo przed Ack.
+    if (historyExpectedSource != 'fw') {
+      historyExpected = count;
+      historyExpectedExact = count < ackCountSaturated;
+      historyExpectedSource = count < ackCountSaturated ? 'ack' : 'ack_min';
+    }
+    if (historySyncIdThis == null) _awaitSyncId = true;
     if (count == 0) {
       historySync = HistorySync.done;
       historyDoneAt = t;
@@ -228,7 +284,7 @@ class ValkorSession {
       return last != null && historyExpected != null && t.difference(last).inSeconds >= historyGiveUpSec;
     }
     final exp = historyExpected;
-    if (exp != null && exp < 255 && historyReceivedThisSync >= exp && historyReceivedThisSync > 0) return true;
+    if (exp != null && historyExpectedExact && historyReceivedThisSync >= exp && historyReceivedThisSync > 0) return true;
     final last = historyLastAt ?? historySyncRequestedAt;
     return last != null && t.difference(last).inMilliseconds >= 3000 && (historyLastAt != null || exp != null);
   }
@@ -251,11 +307,40 @@ class ValkorSession {
     historyDoneAt = t;
   }
 
-  /// Czy pobrano tyle, ile tracker zapowiedział (null = nie wiadomo).
+  /// Czy pobrano tyle, ile tracker zapowiedział (null = nie wiadomo: brak
+  /// zapowiedzi albo tylko dolna granica 255 z Ack bez pakietu HistorySync).
   bool? get historyComplete {
     final e = historyExpected;
-    if (e == null || e >= 255 || historySync != HistorySync.done) return null;
+    if (e == null || !historyExpectedExact || historySync != HistorySync.done) return null;
     return historyReceivedThisSync >= e;
+  }
+
+  /// Przerwy w łączności (ostatnie 10): czasy UTC, długość, pokrycie historią.
+  /// Kolumny: nr;poczatek_utc;koniec_utc;przerwa_s;odebrane_wpisy;powtorzone;
+  /// odzyskany_od_utc;odzyskany_do_utc;pokryte_s;nieodzyskane_s;poczatek_bez_wpisow_s;
+  /// przyczyna;luki_s;liczba_luk;koniec_bez_wpisow_s;nadpisane;procent_odzyskany
+  List<String> historyGapCsv() {
+    final gs = historyCoverage.gaps;
+    final from = gs.length > 10 ? gs.length - 10 : 0;
+    String u(DateTime? d) => d == null ? '' : d.toUtc().toIso8601String();
+    String n(double? v) => v == null ? '' : v.toStringAsFixed(1);
+    return [
+      for (var i = from; i < gs.length; i++)
+        () {
+          final r = gs[i].report();
+          final rr = r.recoveredRange;
+          return 'valkor_przerwa;${i + 1};${u(gs[i].start)};${u(gs[i].end)};${n(r.gapSec)};${gs[i].received};${gs[i].repeats};'
+              '${u(rr?.$1)};${u(rr?.$2)};${n(r.coveredSec)};${n(r.unrecoveredSec)};${n(r.lostAtStartSec)};${r.lostAtStartCause};'
+              '${n(r.holesSec)};${r.holes};${n(r.lostAtEndSec)};${gs[i].overwritten};${n(r.percent)}';
+        }(),
+    ];
+  }
+
+  /// Zapowiedź do wyświetlenia: „381”, „≥255” albo null.
+  String? get historyExpectedLabel {
+    final e = historyExpected;
+    if (e == null) return null;
+    return historyExpectedExact ? '$e' : '≥$e';
   }
 
   /// Liczniki firmware (narastające od uruchomienia trackera) z początku
@@ -365,6 +450,7 @@ class ValkorSession {
     trackerRssiMin = null;
     _trackerRssiSum = _trackerRssiN = 0;
     detectedThisConnectionAt = null;
+    historyCoverage.onLinkLost();
     // Pobieranie przerwane rozłączeniem – po ponownym połączeniu od nowa.
     if (historySync == HistorySync.requested || historySync == HistorySync.receiving) historySync = HistorySync.idle;
   }
@@ -442,6 +528,9 @@ class ValkorSession {
       'valkor_sesja;historia_pobrania;$historySyncs',
       'valkor_sesja;historia_stan;${historySync.name}',
       'valkor_sesja;historia_zapowiedziana_ostatnio;${historyExpected ?? ''}',
+      'valkor_sesja;historia_zapowiedziana_zrodlo;$historyExpectedSource',
+      ...historyGapCsv(),
+      'valkor_sesja;historia_id_pobrania;${historySyncIdThis ?? ''}',
       'valkor_sesja;historia_odebrana_ostatnio;$historyReceivedThisSync',
       'valkor_sesja;historia_kompletna;${historyComplete == null ? 'nieznane' : (historyComplete! ? 1 : 0)}',
       'valkor_sesja;historia_odrzucona_wg_przyczyny;${historyRejectReasons.entries.map((e) => '${e.key}=${e.value}').join(',')}',

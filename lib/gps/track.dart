@@ -28,7 +28,7 @@ class KmSplit {
   double get paceSecPerKm => meters <= 0 ? 0 : seconds / meters * 1000;
 }
 
-const _dist = Distance();
+const _dist = Distance(roundResult: false);
 
 class Track {
   /// Segmenty (nowy segment po każdej pauzie, żeby nie łączyć linią).

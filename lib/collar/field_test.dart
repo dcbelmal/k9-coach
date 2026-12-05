@@ -7,7 +7,6 @@ import 'package:latlong2/latlong.dart';
 
 import '../app_version.dart';
 import '../l10n/l10n.dart';
-import 'app_state.dart';
 import 'collar_link.dart';
 import 'distance_view.dart';
 import '../gps/dog_stats.dart' show maxSegmentSpeedMs;
@@ -50,6 +49,16 @@ class FieldTestSummary {
   final int? batteryStartPct, batteryEndPct, batteryStartMv, batteryEndMv;
   final int reconnects, toBackground;
 
+  /// 0.27.6: oczekiwanie od startu testu na pierwszą pozycję na żywo (s) –
+  /// osobno, nie wlicza się do [maxGapSec].
+  final double? initialWaitSec;
+
+  /// Wpisy historii pominięte jako duplikaty (w oknie testu).
+  final int historyDuplicates;
+
+  /// Od utraty łączności (zdarzenie Bluetooth „utrata”) do pierwszej aktualnej pozycji (s).
+  final List<double> lossToPositionSec;
+
   /// Czas od ponownego połączenia Bluetooth do pierwszej aktualnej pozycji (s).
   final List<double> recoverySec;
   final int valkorPackets, valkorLost;
@@ -70,6 +79,9 @@ class FieldTestSummary {
     this.batteryEndMv,
     required this.reconnects,
     required this.toBackground,
+    this.initialWaitSec,
+    this.historyDuplicates = 0,
+    this.lossToPositionSec = const [],
     required this.recoverySec,
     required this.valkorPackets,
     required this.valkorLost,
@@ -80,6 +92,7 @@ class FieldTestSummary {
     return [
       (tr('Świeże pozycje'), '$freshPositions'),
       (tr('Odstęp odbioru: średnia / mediana'), '${n(meanRxSec)} / ${n(medianRxSec)} s'),
+      (tr('Oczekiwanie na pierwszą pozycję'), initialWaitSec == null ? '–' : '${n(initialWaitSec, 1)} s'),
       (tr('Najdłuższa przerwa transmisji'), '${n(maxGapSec, 1)} s'),
       (tr('Utracone pakiety Valkor'), lossPct == null ? '–' : '${n(lossPct)} % ($valkorLost / ${valkorPackets + valkorLost})'),
       (tr('Średnia dokładność GNSS'), meanAccuracyM == null ? '–' : '${n(meanAccuracyM)} m'),
@@ -91,6 +104,7 @@ class FieldTestSummary {
           recoverySec.isEmpty ? '–' : recoverySec.map((s) => '${n(s, 1)} s').join(', ')),
       (tr('Przejścia aplikacji do tła'), '$toBackground'),
       (tr('Odrzucone pomiary / historyczne'), '$rejected / $historical'),
+      (tr('Duplikaty historii'), '$historyDuplicates'),
     ];
   }
 
@@ -100,7 +114,9 @@ class FieldTestSummary {
       'podsumowanie_testu;swieze_pozycje;$freshPositions',
       'podsumowanie_testu;odstep_odbioru_sredni_s;${n(meanRxSec)}',
       'podsumowanie_testu;odstep_odbioru_mediana_s;${n(medianRxSec)}',
+      // 0.27.6: bez początkowego oczekiwania na pozycję (osobny wiersz).
       'podsumowanie_testu;najdluzsza_przerwa_s;${n(maxGapSec)}',
+      'podsumowanie_testu;oczekiwanie_na_pierwsza_pozycje_s;${n(initialWaitSec)}',
       'podsumowanie_testu;utracone_pakiety_proc;${n(lossPct)}',
       'podsumowanie_testu;pakiety_valkor;$valkorPackets',
       'podsumowanie_testu;pakiety_valkor_utracone;$valkorLost',
@@ -113,9 +129,12 @@ class FieldTestSummary {
       'podsumowanie_testu;bateria_koniec_mv;${n(batteryEndMv)}',
       'podsumowanie_testu;ponowne_polaczenia;$reconnects',
       'podsumowanie_testu;czas_odzyskania_pozycji_s;${recoverySec.map((s) => s.toStringAsFixed(1)).join(',')}',
+      'podsumowanie_testu;czas_odzyskania_pozycji_liczony_od;polaczenie_bluetooth',
+      'podsumowanie_testu;od_utraty_do_pozycji_s;${lossToPositionSec.map((s) => s.toStringAsFixed(1)).join(',')}',
       'podsumowanie_testu;przejscia_do_tla;$toBackground',
       'podsumowanie_testu;pomiary_odrzucone;$rejected',
       'podsumowanie_testu;pomiary_historyczne;$historical',
+      'podsumowanie_testu;historia_duplikaty;$historyDuplicates',
     ];
   }
 }
@@ -179,7 +198,7 @@ double? _meanOf(Iterable<double> xs) => xs.isEmpty ? null : xs.reduce((a, b) => 
 /// Droga bez dryfu: odcinek liczy się dopiero, gdy punkt odsunie się od
 /// ostatniego zaliczonego o więcej niż jego niepewność (co najmniej 3 m).
 double _pathM(Iterable<(LatLng, double?)> pts) {
-  const dist = Distance();
+  const dist = Distance(roundResult: false);
   LatLng? anchor;
   var sum = 0.0;
   for (final (ll, acc) in pts) {
@@ -268,6 +287,11 @@ class FieldTest {
   /// GNSS bez fixa) – w teście liczymy przyrost.
   int? _fwSkipped0, _fwNoFix0, _fwOverwritten0, _fwLostInflight0;
 
+  /// 0.27.6: liczniki firmware zamrożone w chwili zakończenia testu (spójny
+  /// stan końcowy – eksport po zakończeniu nie dolicza późniejszych zdarzeń).
+  int? _fwSkipped1, _fwNoFix1, _fwOverwritten1, _fwLostInflight1;
+  int? _fwEnd(int? frozen, int? now) => running ? now : frozen;
+
   /// Pozycje i zdarzenia z okna testu.
   List<FixLogEntry> entries(CollarDiagnostics d, DateTime now) {
     final to = endedAt ?? now;
@@ -293,11 +317,14 @@ class FieldTest {
     }
     final to = endedAt ?? t;
     var maxGap = rx.isEmpty ? null : rx.reduce(math.max);
-    // Przerwa od startu do pierwszej pozycji i od ostatniej do końca też się liczy.
+    // Przerwa od ostatniej pozycji do końca testu też się liczy. Oczekiwanie od
+    // startu na pierwszą pozycję – osobno (0.27.6; do 0.27.5 wliczane do
+    // najdłuższej przerwy, a do „czasu bez pozycji” nie).
+    double? head;
     if (fresh.isNotEmpty) {
-      final head = fresh.first.receivedAt.difference(startedAt).inMilliseconds / 1000;
+      head = fresh.first.receivedAt.difference(startedAt).inMilliseconds / 1000;
       final tail = to.difference(fresh.last.receivedAt).inMilliseconds / 1000;
-      maxGap = [maxGap ?? 0, head, tail].reduce(math.max);
+      maxGap = [maxGap ?? 0, tail].reduce(math.max);
     }
     double? mean(Iterable<num> v) => v.isEmpty ? null : v.fold<double>(0, (a, b) => a + b) / v.length;
     double? median(List<double> v) {
@@ -309,11 +336,13 @@ class FieldTest {
     final v = c.valkor;
     final packets = (_packets1 ?? v?.stats.packets ?? 0) - _packets0;
     final lost = (_lost1 ?? v?.stats.lost ?? 0) - _lost0;
-    final recovery = <double>[];
+    final recovery = <double>[], lossTo = <double>[];
     for (final ev in events(c.diag, t)) {
-      if (ev.kind != BleEvent.connected) continue;
+      if (ev.kind != BleEvent.connected && ev.kind != BleEvent.lost) continue;
       final first = fresh.where((e) => !e.receivedAt.isBefore(ev.at));
-      if (first.isNotEmpty) recovery.add(first.first.receivedAt.difference(ev.at).inMilliseconds / 1000);
+      if (first.isEmpty) continue;
+      final sec = first.first.receivedAt.difference(ev.at).inMilliseconds / 1000;
+      (ev.kind == BleEvent.connected ? recovery : lossTo).add(sec);
     }
     final endSnap = end ?? FieldTestSnapshot.of(c, t);
     return FieldTestSummary(
@@ -333,6 +362,9 @@ class FieldTest {
       batteryEndMv: endSnap.batteryMv,
       reconnects: endSnap.reconnects - start.reconnects,
       toBackground: endSnap.toBackground - start.toBackground,
+      initialWaitSec: head,
+      historyDuplicates: es.where((e) => e.historical && e.verdict == FixReject.duplicate.name).length,
+      lossToPositionSec: lossTo,
       recoverySec: recovery,
       valkorPackets: packets < 0 ? 0 : packets,
       valkorLost: lost < 0 ? 0 : lost,
@@ -377,7 +409,7 @@ class FieldTest {
     final v = c.valkor;
     final hs = v == null
         ? 'brak_kanalu_valkor'
-        : '${v.historySync.name}${v.historyExpected == null ? '' : ' ${v.historyReceivedThisSync}/${v.historyExpected}'}'
+        : '${v.historySync.name}${v.historyExpectedLabel == null ? '' : ' ${v.historyReceivedThisSync}/${v.historyExpectedLabel}'}'
             '${v.historyComplete == null ? '' : (v.historyComplete! ? ' kompletna' : ' niekompletna')}';
     return RangeStats(
       currentM: fresh.isEmpty ? null : m(fresh.last),
@@ -430,6 +462,26 @@ class FieldTest {
     );
   }
 
+  /// 0.27.6: ostatnia przerwa w łączności i jej pokrycie historią.
+  static List<(String, String)> historyGapRows(CollarLink c) {
+    final g = c.valkor?.historyCoverage.lastClosed;
+    if (g == null) return const [];
+    final r = g.report();
+    String mmss(double s) => '${s ~/ 60} min ${(s % 60).round()} s';
+    String hm(DateTime d) {
+      final l = d.toLocal();
+      return '${l.hour}:${l.minute.toString().padLeft(2, '0')}:${l.second.toString().padLeft(2, '0')}';
+    }
+    final rr = r.recoveredRange;
+    return [
+      (tr('Ostatnia przerwa w łączności'), r.gapSec == null ? '–' : mmss(r.gapSec!)),
+      (tr('Odzyskany zakres'), rr == null ? tr('brak wpisów') : '${hm(rr.$1)}–${hm(rr.$2)} (${mmss(r.coveredSec)})'),
+      (tr('Nieodzyskane'), r.unrecoveredSec <= 0 ? '0 s' : '${mmss(r.unrecoveredSec)}${r.lostAtStartCause == 'nadpisanie' ? tr(' (początek nadpisany)') : ''}'),
+      (tr('Nadpisane wpisy'), '${g.overwritten}'),
+      (tr('Odzyskano z przerwy'), r.percent == null ? '–' : '${r.percent!.toStringAsFixed(0)}%'),
+    ];
+  }
+
   /// Wiersze panelu zależne od rodzaju testu (etykieta, wartość).
   List<(String, String)> extraRows(CollarLink c, {DateTime? now}) {
     final t = now ?? DateTime.now();
@@ -455,6 +507,7 @@ class FieldTest {
               r.trackerRssiMean == null ? tr('niedostępne') : '${n(r.trackerRssiMean, 0)} / ${n(r.trackerRssiMin, 0)} dBm'),
           (tr('Przerwy'), r.gaps.isEmpty ? '–' : r.gaps.map((g) => '${n(g.sec)} s').join(', ')),
           (tr('Historia'), r.historyState),
+          ...historyGapRows(c),
         ]);
       case FieldTestKind.dynamic:
         final d = dynamicStats(c, now: t);
@@ -502,12 +555,21 @@ class FieldTest {
   /// Przyrost licznika firmware w oknie testu (null = firmware go nie podaje).
   int? _fwDelta(int? start, int? now) => start == null || now == null ? null : math.max(0, now - start);
 
+  /// Wersja układu CSV (0.27.6: 2 – czasy w UTC, osobne oczekiwanie na pierwszą pozycję).
+  static const csvSchema = 2;
+
   /// CSV tego testu: opis, podsumowanie, pozycje z okna testu, zdarzenia Bluetooth i liczniki Valkor.
   String csv(CollarLink c, {DateTime? now}) {
     final t = now ?? DateTime.now();
     String clean(String s) => s.replaceAll(';', ',').replaceAll('\n', ' ');
     final v = c.valkor;
+    final off = t.timeZoneOffset;
+    final tz = '${off.isNegative ? '-' : '+'}${off.inHours.abs().toString().padLeft(2, '0')}:${(off.inMinutes.abs() % 60).toString().padLeft(2, '0')}';
     return [
+      // 0.27.6: wersja schematu, strefa czasowa i zakresy liczników.
+      'csv;schemat;$csvSchema',
+      'csv;czas;wszystkie znaczniki czasu w UTC (ISO 8601 z Z); strefa telefonu $tz',
+      'csv;zakresy;podsumowanie_testu i liczniki_testu = okno testu (start-koniec); valkor_sesja = od połączenia z trackerem w tej sesji aplikacji; fw_* bez liczniki_testu = od uruchomienia trackera',
       'test;nazwa;${clean(name)}',
       'test;rodzaj;${kind.code}',
       'test;start_utc;${startedAt.toUtc().toIso8601String()}',
@@ -527,7 +589,7 @@ class FieldTest {
       for (final e in entries(c.diag, t)) e.toCsv(),
       '',
       'zdarzenie_bluetooth;czas;szczegoly',
-      for (final e in events(c.diag, t)) '${e.kind};${e.at.toIso8601String()};${clean(e.detail ?? '')}',
+      for (final e in events(c.diag, t)) '${e.kind};${e.at.toUtc().toIso8601String()};${clean(e.detail ?? '')}',
       ...?v?.csvLines(),
       ...c.recovery.csvLines(),
     ].join('\n');
@@ -546,15 +608,16 @@ class FieldTest {
       'liczniki_testu;czas_bez_pozycji_na_zywo_s;${n(r.noPositionSec)}',
       'liczniki_testu;brakujace_pozycje_na_zywo_1hz;${r.missingLiveSeconds}',
       'liczniki_testu;przerwy_ponad_2s;${r.gaps.length}',
-      'liczniki_testu;fw_pomiary_niewyslane_na_zywo;${_fwDelta(_fwSkipped0, v?.perf?.fixesSkipped) ?? 'niedostepne'}',
-      'liczniki_testu;fw_epoki_gnss_bez_fixa;${_fwDelta(_fwNoFix0, v?.gnssStats?.epochsNoFix) ?? 'niedostepne'}',
+      'liczniki_testu;fw_pomiary_niewyslane_na_zywo;${_fwDelta(_fwSkipped0, _fwEnd(_fwSkipped1, v?.perf?.fixesSkipped)) ?? 'niedostepne'}',
+      'liczniki_testu;fw_epoki_gnss_bez_fixa;${_fwDelta(_fwNoFix0, _fwEnd(_fwNoFix1, v?.gnssStats?.epochsNoFix)) ?? 'niedostepne'}',
+      ..._fixIdCheck(c, t),
       'liczniki_testu;historia_odebrana;${hist.length}',
       'liczniki_testu;historia_przyjeta;${hist.where((e) => e.verdict == 'ok' || e.verdict == 'postoj').length}',
       'liczniki_testu;historia_odrzucona;${hist.where((e) => e.verdict != 'ok' && e.verdict != 'postoj').length}',
       'liczniki_testu;historia_duplikaty;${hist.where((e) => e.verdict == 'duplicate').length}',
       // Nieodzyskana historia: wpisy nadpisane w pełnym buforze trackera (firmware 0.1.2+).
-      'liczniki_testu;fw_historia_nadpisana;${_fwDelta(_fwOverwritten0, v?.gnssStats?.historyOverwritten) ?? 'niedostepne'}',
-      'liczniki_testu;fw_historia_w_drodze_nadpisana;${_fwDelta(_fwLostInflight0, v?.trackerLink?.historyLostInflight) ?? 'niedostepne'}',
+      'liczniki_testu;fw_historia_nadpisana;${_fwDelta(_fwOverwritten0, _fwEnd(_fwOverwritten1, v?.gnssStats?.historyOverwritten)) ?? 'niedostepne'}',
+      'liczniki_testu;fw_historia_w_drodze_nadpisana;${_fwDelta(_fwLostInflight0, _fwEnd(_fwLostInflight1, v?.trackerLink?.historyLostInflight)) ?? 'niedostepne'}',
       'zasieg;odleglosc_teraz_m;${n(r.currentM)}',
       'zasieg;max_odleglosc_z_transmisja_m;${n(r.maxWithTransmissionM)}',
       'zasieg;ostatnia_odleglosc_przed_utrata_m;${n(r.lastBeforeLossM)}',
@@ -578,6 +641,10 @@ class FieldTest {
       'trening;max_predkosc_odcinek_3s_m_s;${n(maxSegmentSpeedMs(TrackRecorder.instance.dogSegments), 2)}',
       'trening;postoj_odrzucone_przesuniecia;${TrackRecorder.instance.dogTrack.stillRejected}',
       'trening;niemozliwe_skoki;${TrackRecorder.instance.dogTrack.jumps}',
+      'trening;postoj_odrzucone_doppler;${TrackRecorder.instance.dogTrack.stillDopplerRejected}',
+      'trening;przesuniecia_po_przerwie;${TrackRecorder.instance.dogTrack.gapShifts}',
+      'trening;przesuniecia_po_przerwie_podejrzane;${TrackRecorder.instance.dogTrack.gapShiftsSuspicious}',
+      'trening;przesuniecie_po_przerwie_max_m;${TrackRecorder.instance.dogTrack.gapShiftMaxM.toStringAsFixed(1)}',
       'trening;przebudowy_po_historii;${TrackRecorder.instance.dogTrack.rebuilds}',
       'dynamiczny;srednia_predkosc_w_ruchu_m_s;${n(dy.meanMovingSpeedMs, 2)}',
       'dynamiczny;max_odleglosc_od_telefonu_m;${n(dy.maxFromPhoneM)}',
@@ -587,8 +654,26 @@ class FieldTest {
     ];
   }
 
+  /// Zgodność numeru pomiaru (fix_id) z epokami GNSS: przyrost numeru między
+  /// pierwszą a ostatnią pozycją na żywo w teście a czas pomiarów (1 Hz).
+  List<String> _fixIdCheck(CollarLink c, DateTime t) {
+    final live = [
+      for (final e in entries(c.diag, t))
+        if (_fresh(e) && e.fixId != null && e.fixId! > 0 && e.fixAt != null) e
+    ];
+    if (live.length < 2) return const ['liczniki_testu;fix_id_przyrost;', 'liczniki_testu;fix_id_epoki_oczekiwane_1hz;'];
+    var delta = live.last.fixId! - live.first.fixId!;
+    if (delta < 0) delta += 0xFFFF;
+    final sec = live.last.fixAt!.difference(live.first.fixAt!).inMilliseconds / 1000;
+    return ['liczniki_testu;fix_id_przyrost;$delta', 'liczniki_testu;fix_id_epoki_oczekiwane_1hz;${sec.round()}'];
+  }
+
   void _freeze(CollarLink c, DateTime t) {
     endedAt = t;
+    _fwSkipped1 = c.valkor?.perf?.fixesSkipped;
+    _fwNoFix1 = c.valkor?.gnssStats?.epochsNoFix;
+    _fwOverwritten1 = c.valkor?.gnssStats?.historyOverwritten;
+    _fwLostInflight1 = c.valkor?.trackerLink?.historyLostInflight;
     end = FieldTestSnapshot.of(c, t);
     _packets1 = c.valkor?.stats.packets;
     _lost1 = c.valkor?.stats.lost;

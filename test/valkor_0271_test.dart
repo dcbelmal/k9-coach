@@ -195,7 +195,10 @@ void main() {
       expect(c.valkor!.stats.maxLiveGapSec, closeTo(1, 0.01));
       expect(r.dogTrack.samples, hasLength(600));
       expect(r.dogSegments.where((s) => s.isNotEmpty), hasLength(1));
-      expect(r.dogMeters, closeTo(599 * 1.5, 2));
+      // 0.27.6: odległości bez zaokrąglania do pełnych metrów – brakuje najwyżej
+      // ostatniego odcinka w promieniu dryfu (do 0.27.5 sumy zaokrągleń dawały akurat 898,5).
+      expect(r.dogMeters, lessThanOrEqualTo(599 * 1.5 + 0.01));
+      expect(r.dogMeters, greaterThan(599 * 1.5 - 4));
       expect(c.dog!.fix!.source, FixSource.valkor);
       expect(c.dog!.fix!.fixId, 600);
     });
@@ -268,7 +271,9 @@ void main() {
       expect(c.status(now: at(60.5)), DogLink.live);
       expect(r.dogSegments.where((s) => s.isNotEmpty), hasLength(2));
       // Pierwszy pomiar to stabilizacja (FixTrust: 2 spójne pomiary) – trasa od drugiego.
-      expect(r.dogMeters, closeTo(18 * 1.5 + 10 * 1.5, 0.5));
+      // 0.27.6: bez zaokrąglania – końcówka każdego odcinka w promieniu dryfu (≤ 1 krok) nie jest liczona.
+      expect(r.dogMeters, lessThanOrEqualTo(18 * 1.5 + 10 * 1.5 + 0.01));
+      expect(r.dogMeters, greaterThan(18 * 1.5 + 10 * 1.5 - 3.1));
       // Przerwa 5 s (krótsza niż próg) – jeden odcinek.
       final b = DogTrackBuilder(gapSec: FreshnessLimits.sport.trackGapSec);
       for (var s = 0; s < 10; s++) {
@@ -289,7 +294,8 @@ void main() {
       }
       expect(c.status(now: at(12.6)), DogLink.gnssLost);
       final g = c.indicators(now: at(12.6)).firstWhere((i) => i.name == 'GNSS trackera');
-      expect(g.level, IndicatorLevel.warn);
+      // 0.27.6 (specyfikacja, sekcja 6): brak fixu potwierdzony przez tracker = czerwony.
+      expect(g.level, IndicatorLevel.bad);
       final b = c.indicators(now: at(12.6)).first;
       expect(b.level, IndicatorLevel.ok); // Bluetooth działa
     });

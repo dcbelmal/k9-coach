@@ -211,7 +211,7 @@ class _ValkorTrackScreenState extends State<ValkorTrackScreen> {
     if (!mapReady) return;
     final pts = [?_anyDogLl, ?_meLl];
     if (pts.isEmpty) return;
-    if (pts.length == 1 || const Distance()(pts.first, pts.last) < 20) {
+    if (pts.length == 1 || const Distance(roundResult: false)(pts.first, pts.last) < 20) {
       map.move(pts.first, 17);
       return;
     }
@@ -480,7 +480,7 @@ class _ValkorTrackScreenState extends State<ValkorTrackScreen> {
     if (me == null || dogLl == null || v.state != DistanceState.estimate) return null;
     final d = v.m!;
     if (d < 3 || (v.uncertaintyM != null && d <= v.uncertaintyM!)) return null;
-    return (const Distance().bearing(me, dogLl) + 360) % 360;
+    return (const Distance(roundResult: false).bearing(me, dogLl) + 360) % 360;
   }
 
   Widget _radarView(LatLng? me, LatLng? dogLl, bool live) {

@@ -6,7 +6,7 @@ import '../l10n/l10n.dart';
 import 'fix_filter.dart';
 import 'pos_filter.dart';
 
-const _d = Distance();
+const _d = Distance(roundResult: false);
 
 /// Pozycja telefonu (przewodnika) z czasem pomiaru i dokładnością, surowa
 /// i – gdy jest – po filtrze ([filtered], [filteredAccM]).
@@ -300,6 +300,42 @@ class DogDistance {
     final age = now.difference(me.at).inMilliseconds / 1000;
     if (age > phoneFreshSec) return tr('pozycja telefonu nieaktualna ({0} s)', [age.round()]);
     return null;
+  }
+}
+
+/// Histereza komunikatu „Pies w pobliżu” (0.27.6, test G3: przy 1–5 m stan
+/// przełączał się między „w pobliżu” a odległością co kilka sekund).
+///
+/// Wejście – jak dotąd ([DogDistance.withinError]). Wyjście dopiero, gdy
+/// odległość jest poza promieniem przez co najmniej [holdSec] s, chyba że
+/// wyraźnie go przekracza (promień + max(3 m, 30% promienia)) albo niepewność
+/// rośnie ponad 1,5 × granicę – wtedy od razu. Oddalenia nie ukrywamy dłużej
+/// niż [holdSec] s.
+class NearbyLatch {
+  static const holdSec = 3.0;
+  bool on = false;
+  DateTime? _outSince;
+
+  bool update({required bool enter, required double m, required double radiusM, required double uncertaintyM, required DateTime now}) {
+    if (enter) {
+      on = true;
+      _outSince = null;
+      return true;
+    }
+    if (!on) return false;
+    final hardOut = m > radiusM + math.max(3.0, radiusM * 0.3) || uncertaintyM > DogDistance.nearbyMaxUncertaintyM * 1.5;
+    final since = _outSince ??= now;
+    if (hardOut || now.difference(since).inMilliseconds / 1000 >= holdSec) {
+      on = false;
+      _outSince = null;
+      return false;
+    }
+    return true;
+  }
+
+  void reset() {
+    on = false;
+    _outSince = null;
   }
 }
 

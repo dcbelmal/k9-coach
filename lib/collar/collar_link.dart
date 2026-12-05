@@ -28,6 +28,7 @@ import 'valkor_proto.dart';
 import 'valkor_session.dart';
 
 export 'app_state.dart';
+export 'history_coverage.dart';
 export 'dog_distance.dart';
 export 'fast_mode.dart';
 export 'link_recovery.dart' show LinkRecovery, RecoveryAction, RecoveryRecord;
@@ -108,6 +109,15 @@ class CollarNode {
   /// Ostatni zaległy pomiar (z kolejki po połączeniu) – nie „na żywo”.
   CollarFix? lastHistorical;
 
+  /// 0.27.6: po (ponownym) połączeniu pierwszy pomiar na żywo sprawdza, czy
+  /// odbiornik miał fix przez całą przerwę ([gnssContinuous]); dopiero brak
+  /// dowodu ciągłości uruchamia stabilizację od nowa.
+  bool reconnectCheckPending = false;
+
+  /// Wynik ostatniego sprawdzenia ciągłości (null = jeszcze nie sprawdzano).
+  bool? lastContinuity;
+  int continuityConfirmed = 0, continuityUnconfirmed = 0;
+
   /// Pozycja do pokazania na mapie: po filtrze, a bez niego surowa.
   LatLng? get displayLl => fix == null ? null : (smooth.position ?? fix!.ll);
 
@@ -137,7 +147,7 @@ class CollarNode {
     if (a == null || b == null) return null;
     final dt = b.fixAt.difference(a.fixAt).inMilliseconds / 1000;
     if (dt <= 0 || dt > 120) return null;
-    return const Distance()(a.ll, b.ll) / dt;
+    return const Distance(roundResult: false)(a.ll, b.ll) / dt;
   }
 
   /// Kierunek ruchu (stopnie od północy) z dwóch ostatnich pomiarów z ruchem.
@@ -145,8 +155,8 @@ class CollarNode {
     final a = prevMoved, b = lastMoved;
     if (a == null || b == null) return null;
     if (b.fixAt.difference(a.fixAt).inSeconds > 120) return null;
-    if (const Distance()(a.ll, b.ll) < 5) return null;
-    return (const Distance().bearing(a.ll, b.ll) + 360) % 360;
+    if (const Distance(roundResult: false)(a.ll, b.ll) < 5) return null;
+    return (const Distance(roundResult: false).bearing(a.ll, b.ll) + 360) % 360;
   }
 
   String get name => (longName?.isNotEmpty ?? false) ? longName! : (shortName ?? meshNodeId(num));
@@ -527,6 +537,26 @@ class CollarLink extends ChangeNotifier {
   /// i ostatni pakiet nie starszy niż próg ciszy dla trybu. Gdy kanał
   /// zamilknie, pozycje Meshtastic tego trackera są przyjmowane (tryb
   /// awaryjny), a po powrocie pakietów Valkor – znowu pomijane.
+  /// 0.27.6: czy odbiornik trackera miał ważny fix przez całą przerwę między
+  /// dwoma pomiarami na żywo [prev] → [f]. Dowód: numer pomiaru GNSS (fixId,
+  /// protokół Valkor 1.1+) rośnie o 1 przy każdym ważnym pomiarze, także bez
+  /// połączenia; przyrost zgodny z czasem pomiarów (okres [periodSec], 1 Hz
+  /// gdy nieznany) = brak utraconych epok. Restart trackera zeruje numerację,
+  /// więc przyrost się nie zgadza. Brak numerów (Meshtastic, firmware 0.1.0)
+  /// albo czasu GNSS = nie wiadomo → false (ostrożna walidacja).
+  static bool gnssContinuous(CollarFix? prev, CollarFix f, {double? periodSec}) {
+    if (prev == null || prev.source != FixSource.valkor || f.source != FixSource.valkor) return false;
+    final a = prev.fixId, b = f.fixId;
+    if (a == null || b == null || a == 0 || b == 0 || !prev.timeIsFix || !f.timeIsFix) return false;
+    final dt = f.fixAt.difference(prev.fixAt).inMilliseconds / 1000;
+    if (dt <= 0 || dt > 12 * 3600) return false;
+    var delta = b - a;
+    if (delta <= 0) delta += 0xFFFF; // licznik 1..65535 (0 = brak)
+    final period = (periodSec ?? 1.0).clamp(0.5, 30.0);
+    final expected = dt / period;
+    return delta >= 0.9 * expected - 1 && delta <= 1.1 * expected + 2;
+  }
+
   bool valkorDelivering(DateTime t) {
     final v = valkor, rx = v?.lastRx;
     if (v == null || rx == null || state != CollarState.connected) return false;
@@ -830,9 +860,11 @@ class CollarLink extends ChangeNotifier {
     if (recovery.adapterOff) return; // czekamy na włączenie Bluetooth
     sessionStart ??= DateTime.now();
     recovery.onAttempt();
-    // Po połączeniu pozycję trackera ustalamy od nowa (seria spójnych pomiarów).
+    // Po połączeniu pozycję trackera sprawdzamy przy pierwszym pomiarze na żywo:
+    // gdy numeracja pomiarów GNSS potwierdza ciągły fix przez przerwę (H5–H8),
+    // bez ponownej stabilizacji; w przeciwnym razie – od nowa (seria spójnych pomiarów).
     for (final n in nodes.values) {
-      n.trust.reset(tr('połączenie trackera'), DateTime.now());
+      n.reconnectCheckPending = true;
     }
     state = CollarState.connecting;
     error = null;
@@ -1365,7 +1397,23 @@ class CollarLink extends ChangeNotifier {
           // Stabilizacja: seria spójnych pomiarów; po skoku albo przerwie
           // filtr Kalmana zaczyna od nowa w nowym miejscu (bez wleczenia się
           // za starą, błędną pozycją).
-          final ev = n.trust.add(f.ll, f.fixAt, accuracyM: f.accuracyM, hdop: f.hdop, sats: f.sats, speedMs: f.speedMs);
+          // Ciągłość GNSS przez przerwę w danych (Bluetooth): numer pomiaru trackera.
+          final prevLive = n.fix;
+          final continuous = gnssContinuous(prevLive, f, periodSec: valkor?.gnssIntervalSec);
+          if (prevLive != null && f.fixAt.difference(prevLive.fixAt).inMilliseconds > 5000) {
+            n.lastContinuity = continuous;
+            if (continuous) {
+              n.continuityConfirmed++;
+            } else {
+              n.continuityUnconfirmed++;
+            }
+          }
+          if (n.reconnectCheckPending) {
+            n.reconnectCheckPending = false;
+            if (!continuous) n.trust.reset(tr('połączenie trackera'), f.fixAt);
+          }
+          final ev = n.trust.add(f.ll, f.fixAt,
+              accuracyM: f.accuracyM, hdop: f.hdop, sats: f.sats, speedMs: f.speedMs, continuous: continuous);
           // Jakość GNSS (0.27.2): realistyczna niepewność, korekty, odzyskanie
           // sygnału, pozycja zatrzymana. Spójność serii (FixTrust) nie wystarcza.
           final q = n.qualityFor(f.source);
@@ -1377,7 +1425,8 @@ class CollarLink extends ChangeNotifier {
               sats: f.sats,
               speedMs: f.speedMs,
               detail: f.source == FixSource.valkor ? valkor?.detailFor(f.fixId) : null,
-              accFromHdop: vp?.accuracyEstimated ?? true);
+              accFromHdop: vp?.accuracyEstimated ?? true,
+              continuous: continuous);
           if (ev == TrustEvent.jump || ev == TrustEvent.start || a.correction) n.smooth.reset();
           // Trasa: pomiar spójny (FixTrust) i bez korekty. Odległość i alarmy
           // wymagają dodatkowo końca stabilizacji GNSS (unstableReason).
@@ -1817,6 +1866,7 @@ class CollarLink extends ChangeNotifier {
   void _valkorHistorical(int node, ValkorPosition p, DateTime t) {
     final at = p.fixTime;
     final v = valkor!;
+    if (at != null) v.historyCoverage.onHistorical(at);
     final reason = historyRejectReason(p);
     final n = nodes.putIfAbsent(node, () => CollarNode(node));
     final e = MeshPositionEvent(node, valkorToMesh(p), valkor: true, valkorPacket: p);
@@ -1865,7 +1915,8 @@ class CollarLink extends ChangeNotifier {
         historical: true,
         rawFixAt: at,
         source: FixSource.valkorHistory,
-        fixId: p.fixId);
+        fixId: p.fixId,
+        trackerStill: p.stationary);
     _log(e, t, FixVerdict.ok(f), false, n, source: FixSource.valkorHistory);
     diag.historical++;
     diag.accepted++;
@@ -1930,10 +1981,12 @@ class CollarLink extends ChangeNotifier {
       snr: e.rssi == null || e.rssi == 0 ? null : e.snr,
       bleRssi: diag.bleRssi,
       phoneAccuracyM: h?.accuracyM,
-      distanceM: h == null ? null : const Distance()(h.ll, LatLng(p.lat, p.lng)),
+      distanceM: h == null ? null : const Distance(roundResult: false)(h.ll, LatLng(p.lat, p.lng)),
       reply: reply,
       verdict: f == null ? v.reject!.name : (f.moved ? 'ok' : 'postoj'),
-      historical: f?.historical ?? false,
+      // 0.27.6: odrzucony wpis historii też jest historyczny (do 0.27.5 false –
+      // stąd „0 duplikatów” w podsumowaniu testu przy 74 w sesji).
+      historical: f?.historical ?? (src == FixSource.valkorHistory),
       trusted: f?.trusted,
       clockOffsetSec: diag.clockOffsetSec,
       noDistanceReason: f == null || dd?.matchedM != null ? null : DogDistance.whyNot(f, HandlerTrack.instance, now: t),
@@ -2144,9 +2197,9 @@ class CollarLink extends ChangeNotifier {
           final base = med == null ? tr('odbiór pozycji') : tr('odbiór pozycji co ~{0} s', [s1(med)]);
           // Synchronizacja historii w tle (pozycje na żywo mają pierwszeństwo).
           if (v.historySync == HistorySync.receiving) {
-            final e = v.historyExpected;
+            final e = v.historyExpectedLabel;
             return ConnIndicator(name, IndicatorLevel.ok,
-                '$base · ${tr('pobieranie historii {0}', [e == null || e >= 255 ? '${v.historyReceivedThisSync}' : '${v.historyReceivedThisSync}/$e'])}');
+                '$base · ${tr('pobieranie historii {0}', [e == null ? '${v.historyReceivedThisSync}' : '${v.historyReceivedThisSync}/$e'])}');
           }
           return ConnIndicator(name, IndicatorLevel.ok, base);
       }
@@ -2157,8 +2210,21 @@ class CollarLink extends ChangeNotifier {
       final f = dog?.fix;
       final s = v?.status, sAt = v?.statusAt;
       final statusNewer = s != null && sAt != null && (f == null || sAt.isAfter(f.receivedAt));
+      // 0.27.6: stan odbiornika znamy tylko przy działającej łączności. Bez niej
+      // – szary „nieznany” z wiekiem ostatniego fixu, nigdy „utrata GNSS”
+      // (H5–H8: odbiornik miał fix przez całe rozłączenie).
+      final dn = dogNode;
+      final direct = dn != null && dn == myNode;
+      final linkUp = state == CollarState.connected &&
+          (v == null || !direct || valkorDelivering(t) || (f != null && !f.historical && f.ageSec(t) <= valkorLimits.channelSilentSec));
+      if (!linkUp) {
+        final age = f?.ageSec(t).round();
+        return ConnIndicator(name, IndicatorLevel.na,
+            age == null ? tr('stan nieznany – brak łączności z trackerem') : tr('stan nieznany – brak łączności; ostatni fix {0} s temu', [age]));
+      }
+      // Czerwony tylko, gdy tracker sam potwierdza brak fixu.
       if (statusNewer && s.gnss == ValkorGnss.lost) return ConnIndicator(name, IndicatorLevel.bad, tr('tracker zgubił sygnał GNSS'));
-      if (statusNewer && s.gnss == ValkorGnss.searching) return ConnIndicator(name, IndicatorLevel.warn, tr('tracker szuka satelitów'));
+      if (statusNewer && s.gnss == ValkorGnss.searching) return ConnIndicator(name, IndicatorLevel.bad, tr('tracker szuka satelitów (brak fixu)'));
       if (f == null || f.historical) return ConnIndicator(name, IndicatorLevel.na, tr('brak pomiaru'));
       final fr = limitsFor(f).classify(f.ageSec(t));
       final detail = [
@@ -2166,10 +2232,16 @@ class CollarLink extends ChangeNotifier {
         if (f.hdop != null) 'HDOP ${f.hdop!.toStringAsFixed(2).replaceAll('.', ',')}',
         if (f.accuracyM != null) '±${s1(f.accuracyM!)} m',
       ].join(' · ');
+      // Żółty: pogorszona jakość albo rzeczywista stabilizacja (ocena GNSS pomiaru).
+      final qs = f.gnssState;
+      final degraded = qs == GnssState.weak || qs == GnssState.suspect || qs == GnssState.stabilizing || qs == GnssState.recovered;
       return switch (fr) {
+        Freshness.live when degraded =>
+          ConnIndicator(name, IndicatorLevel.warn, [GnssQuality.stateText(qs!) ?? '', if (detail.isNotEmpty) detail].join(' · ')),
         Freshness.live => ConnIndicator(name, IndicatorLevel.ok, detail.isEmpty ? tr('fix') : detail),
         Freshness.delayed => ConnIndicator(name, IndicatorLevel.warn, tr('pomiar opóźniony ({0} s)', [f.ageSec(t).round()])),
-        _ => ConnIndicator(name, IndicatorLevel.bad, tr('brak nowego pomiaru od {0} s', [f.ageSec(t).round()])),
+        // Łączność jest, a pomiarów brak i tracker nie zgłosił braku fixu – nieznany, nie awaria.
+        _ => ConnIndicator(name, IndicatorLevel.na, tr('brak nowego pomiaru od {0} s – stan nieznany', [f.ageSec(t).round()])),
       };
     }
 
@@ -2204,6 +2276,7 @@ class CollarLink extends ChangeNotifier {
 
   @visibleForTesting
   void resetForTest({bool loaded = true}) {
+    DistanceView.nearbyLatches.clear();
     state = CollarState.off;
     deviceId = null;
     deviceName = null;
