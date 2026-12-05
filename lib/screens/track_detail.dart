@@ -5,6 +5,7 @@ import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../collar/csv_file.dart';
 import '../files/file_store.dart';
 import '../gps/records.dart';
 import '../gps/track.dart';
@@ -122,6 +123,22 @@ class _TrackDetailScreenState extends State<TrackDetailScreen> {
         );
       },
     );
+  }
+
+  /// 0.27.4: diagnostyka zapisana automatycznie przy zapisie spaceru.
+  Future<void> _exportDiag(TrainingSession t) async {
+    final text = await FileStore.readText(t.diagRef!);
+    if (!mounted) return;
+    if (text == null) {
+      toast(context, tr('Brak pliku diagnostyki tego spaceru.'));
+      return;
+    }
+    String two(int v) => v.toString().padLeft(2, '0');
+    final d = t.date;
+    final name = 'valkor-spacer-${d.year}${two(d.month)}${two(d.day)}-${two(d.hour)}${two(d.minute)}.csv';
+    final path = await saveCsvFile(name, text);
+    if (!mounted) return;
+    toast(context, path == null ? tr('Nie udało się zapisać pliku.') : tr('Zapisano: {0}', [path]));
   }
 
   Widget _body(TrainingSession t) {
@@ -285,6 +302,19 @@ class _TrackDetailScreenState extends State<TrackDetailScreen> {
             gap16,
             IgpTrackingCard(training: t, track: trk),
           ],
+        ],
+        if (t.diagRef != null) ...[
+          gap12,
+          Align(
+            alignment: Alignment.centerLeft,
+            child: OutlinedButton.icon(
+              key: const ValueKey('export-walk-diag'),
+              style: OutlinedButton.styleFrom(minimumSize: const Size(0, 40)),
+              onPressed: () => _exportDiag(t),
+              icon: const Icon(Icons.save_alt_rounded, size: 18),
+              label: Text(tr('Eksportuj diagnostykę spaceru (CSV)')),
+            ),
+          ),
         ],
         if (widget.fresh) ...[
           gap12,

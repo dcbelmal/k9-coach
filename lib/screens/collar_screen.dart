@@ -49,6 +49,10 @@ String collarStatusText(CollarLink c) {
         if (f != null && c.status() != DogLink.live) tr('ostatnia znana pozycja {0}', [collarAge(f.fixAt)]),
         if (c.dog?.battery != null) collarBattery(c.dog!.battery),
       ];
+      // 0.27.5: samo połączenie Bluetooth to nie sprawny tracker – brak usługi Valkor mimo firmware Valkor.
+      if (c.valkorService == ValkorService.missing) {
+        return '${tr('Bluetooth połączony')} · ${tr('brak usługi Valkor – tracker niezgodny')} · ${parts.join(' · ')}';
+      }
       return '${tr('Połączona')} · ${parts.join(' · ')}';
   }
 }
@@ -410,9 +414,11 @@ class _CollarScreenState extends State<CollarScreen> {
               if (n?.movedAt != null) row(tr('Ostatni ruch psa'), collarAge(n!.movedAt)),
               if (n?.lastPacketAt != null) row(tr('Ostatni pakiet od psa'), collarAge(n!.lastPacketAt)),
             ],
+            if (c.gnssProblem(now) != null) row(tr('GPS trackera – problem'), c.gnssProblem(now)!),
             if (c.valkor != null) ...[
               head(tr('Firmware Valkor Track (bezpośredni GPS)')),
               for (final r in c.valkor!.rows()) row(r.$1, r.$2),
+              if (c.valkor!.supportsGnssHealth) _gnssButtons(c),
             ],
             head(tr('GPS telefonu')),
             row(tr('GPS telefonu: szacowany błąd'), phone?.accuracyM == null ? '–' : '~${phone!.accuracyM!.round()} m'),
@@ -687,6 +693,53 @@ class _CollarScreenState extends State<CollarScreen> {
 }
 
 /// Ostrzeżenie: kanał Meshtastic zaokrągla pozycję psa (domyślny kanał publiczny).
+/// Restart / włączenie odbiornika GPS w trackerze (firmware 0.1.3, panel deweloperski).
+Widget _gnssButtons(CollarLink c) => Builder(builder: (context) {
+      final g = c.valkor?.gnssHealth;
+      final disabled = g?.state == ValkorGnssHealth.disabledByConfig;
+      final ack = c.valkor?.lastGnssControlAck;
+      Future<void> run(int what) async {
+        final err = await c.gnssControl(what);
+        if (!context.mounted) return;
+        toast(context, err ?? tr('Wysłano polecenie do trackera.'));
+      }
+
+      return Padding(
+        padding: const EdgeInsets.only(top: 6),
+        child: Wrap(spacing: 8, runSpacing: 6, crossAxisAlignment: WrapCrossAlignment.center, children: [
+          if (disabled)
+            FilledButton.tonalIcon(
+              key: const ValueKey('gnss-enable'),
+              style: FilledButton.styleFrom(minimumSize: const Size(0, 40)),
+              onPressed: () => run(3),
+              icon: const Icon(Icons.gps_fixed_rounded, size: 18),
+              label: Text(tr('Włącz GNSS')),
+            ),
+          OutlinedButton.icon(
+            key: const ValueKey('gnss-restart'),
+            style: OutlinedButton.styleFrom(minimumSize: const Size(0, 40)),
+            onPressed: () => run(1),
+            icon: const Icon(Icons.restart_alt_rounded, size: 18),
+            label: Text(tr('Restart GNSS')),
+          ),
+          OutlinedButton(
+            key: const ValueKey('gnss-restart-reset'),
+            style: OutlinedButton.styleFrom(minimumSize: const Size(0, 40)),
+            onPressed: () => run(2),
+            child: Text(tr('Restart GNSS z resetem')),
+          ),
+          if (ack != null)
+            Text(switch (ack.result) {
+              0 => tr('Tracker: przyjęto'),
+              5 => tr('Tracker: zajęty – spróbuj za chwilę'),
+              6 => tr('Tracker: niemożliwe'),
+              7 => tr('Tracker: już w tym stanie'),
+              _ => tr('Tracker: błąd {0}', [ack.result]),
+            }),
+        ]),
+      );
+    });
+
 class CollarCoarseWarning extends StatelessWidget {
   const CollarCoarseWarning({super.key});
 

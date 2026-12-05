@@ -63,8 +63,18 @@ class DistanceView {
   /// Bluetooth wspiera ocenę „pies w pobliżu”.
   final bool bleNear;
 
+  /// Brak pozycji psa z przyczyny po stronie odbiornika GPS trackera ([reason] ją opisuje).
+  final bool gnssFault;
+
   const DistanceView(this.state,
-      {this.m, this.uncertaintyM, this.dd, this.lastAgeSec, this.reason, this.bleConflict = false, this.bleNear = false});
+      {this.m,
+      this.uncertaintyM,
+      this.dd,
+      this.lastAgeSec,
+      this.reason,
+      this.bleConflict = false,
+      this.bleNear = false,
+      this.gnssFault = false});
 
   /// Odległość pokazywana jako liczba (z niepewnością).
   bool get hasDistance =>
@@ -88,7 +98,7 @@ class DistanceView {
 
   /// Duży napis: „Pies w pobliżu”, „12 m ± 7 m”, „Oczekiwanie na lokalizację telefonu”…
   String get text => switch (state) {
-        DistanceState.noDog => tr('Czekam na pozycję psa…'),
+        DistanceState.noDog => gnssFault ? reason! : tr('Czekam na pozycję psa…'),
         DistanceState.waitingPhone => tr('Oczekiwanie na lokalizację telefonu'),
         DistanceState.stabilizing => tr('Stabilizacja GPS'),
         DistanceState.suspect => tr('Podejrzana pozycja GPS'),
@@ -101,7 +111,7 @@ class DistanceView {
 
   /// Zdanie do karty spaceru: „Pies 12 m ± 7 m od Ciebie” itd.
   String get sentence => switch (state) {
-        DistanceState.noDog => tr('Czekam na pozycję psa…'),
+        DistanceState.noDog => gnssFault ? reason! : tr('Czekam na pozycję psa…'),
         DistanceState.waitingPhone => tr('Oczekiwanie na lokalizację telefonu'),
         DistanceState.stabilizing => tr('Stabilizacja GPS'),
         DistanceState.suspect => tr('Podejrzana pozycja GPS'),
@@ -160,7 +170,12 @@ class DistanceView {
     final node = c.nodeOf(dogId);
     final last = c.lastKnown(dogId);
     final LatLng? dogLl = node?.displayLl ?? last?.ll;
-    if (dogLl == null) return const DistanceView(DistanceState.noDog, reason: 'brak pozycji psa');
+    if (dogLl == null) {
+      // 0.27.4: przyczyna po stronie odbiornika GPS trackera (np. GPS wyłączony
+      // 3 kliknięciami – test 29.11) zamiast ogólnego „Czekam na pozycję psa…”.
+      final gp = c.gnssProblem(now);
+      return DistanceView(DistanceState.noDog, reason: gp ?? 'brak pozycji psa', gnssFault: gp != null);
+    }
     final track = HandlerTrack.instance;
     if (link.current) {
       final dd = c.distanceTo(dogId, now: now);

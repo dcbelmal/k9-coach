@@ -45,7 +45,27 @@ class MeshBle {
   static const service = '6ba1b218-15a8-461f-9fa8-5dcae273eafd';
   static const toRadio = 'f75c76d2-129e-4dad-a1dd-7866124401e7';
   static const fromRadio = '2c55e69e-4993-11ed-b878-0242ac120002';
-  static const fromNum = 'ed9da18b-2c40-4c4b-b812-07c1b2e1ef10';
+  // 0.27.5: właściwy UUID FromNum z Meshtastic (BluetoothCommon.h). Do 0.27.4 był tu
+  // błędny – subskrypcja zawsze się nie udawała, a aplikacja odpytywała co kilka sekund.
+  static const fromNum = 'ed9da18c-a800-4f66-a670-aa7547e34453';
+}
+
+/// Device Information (standard Bluetooth): Software Revision niesie wersję Valkor Track.
+class DisBle {
+  static const service = '0000180a-0000-1000-8000-00805f9b34fb';
+  static const softwareRev = '00002a28-0000-1000-8000-00805f9b34fb';
+}
+
+/// Usługa Valkor przy bieżącym połączeniu (0.27.5).
+enum ValkorService {
+  /// jeszcze nie sprawdzono
+  unknown,
+  /// zwykły Meshtastic – brak usługi i brak Valkor w Device Information
+  notValkor,
+  /// firmware Valkor (Device Information), ale usługi Valkor brak także po odświeżeniu pamięci GATT
+  missing,
+  /// usługa jest
+  present,
 }
 
 enum CollarState { off, connecting, connected, lost }
@@ -559,7 +579,7 @@ class CollarLink extends ChangeNotifier {
   /// Czy czeka zaplanowana próba łączenia (testy).
   @visibleForTesting
   bool get retryPending => _retry?.isActive ?? false;
-  StreamSubscription<bool>? _connSub;
+  StreamSubscription<BleConnectionChange>? _connSub;
   StreamSubscription<Uint8List>? _notifySub;
   Timer? _poll;
   Timer? _retry;
@@ -827,8 +847,13 @@ class CollarLink extends ChangeNotifier {
         await _scanFor(id, const Duration(seconds: 8));
       }
       await UniversalBle.connect(id, timeout: const Duration(seconds: 20));
-      _connSub = UniversalBle.connectionStream(id).listen((up) {
-        if (!up) _onLost(why: tr('Bluetooth rozłączony'));
+      // 0.27.4: przyczyna rozłączenia z systemu (utrata zasięgu / tracker
+      // zamknął połączenie / nieudane połączenie) – do diagnostyki i CSV.
+      _connSub = UniversalBle.connectionChangeStream(id).listen((c) {
+        if (c.isConnected) return;
+        final reason = CollarDiagnostics.disconnectReason(c.errorCode?.name, c.nativeErrorCode);
+        diag.noteDisconnect(reason);
+        _onLost(why: '${tr('Bluetooth rozłączony')} ($reason)');
       });
       final services = await UniversalBle.discoverServices(id);
       if (!services.any((s) => s.uuid.toLowerCase() == MeshBle.service)) {
@@ -849,7 +874,25 @@ class CollarLink extends ChangeNotifier {
       } catch (_) {
         // Bez powiadomień i tak odpytujemy urządzenie co kilka sekund.
       }
-      await _openValkor(id, services.any((s) => s.uuid.toLowerCase() == ValkorBle.service));
+      _gattRefreshedThisConn = false;
+      _valkorUnavailable = false;
+      final rev = await _readSoftwareRev(id);
+      if (rev != null) diag.softwareRev = rev;
+      var hasValkor = hasService(services, ValkorBle.service);
+      // 0.27.5: Android pamięta listę usług sparowanego trackera. Po zmianie firmware
+      // może podawać starą listę – wtedy jedno odświeżenie pamięci GATT na połączenie.
+      if (!hasValkor && revIsValkor(diag.softwareRev)) {
+        final fresh = await _refreshServices(id, tr('brak usługi Valkor, a firmware to Valkor Track'));
+        if (fresh != null) hasValkor = hasService(fresh, ValkorBle.service);
+      }
+      valkorService = hasValkor
+          ? ValkorService.present
+          : (revIsValkor(diag.softwareRev) ? ValkorService.missing : ValkorService.notValkor);
+      diag.valkorService = valkorService.name;
+      if (valkorService == ValkorService.missing) {
+        diag.addBleEvent(DateTime.now(), BleEvent.valkorMissing, diag.softwareRev);
+      }
+      await _openValkor(id, hasValkor);
       _openedAt = DateTime.now();
       config.clear();
       _configId = meshRandomId();
@@ -1028,6 +1071,8 @@ class CollarLink extends ChangeNotifier {
   Future<void> _forceReconnect(String why) async {
     if (_opening || state != CollarState.connected) return;
     recovery.forcedReconnects++;
+    final v = valkor;
+    if (v != null && v.lastRxThisConnection == null) diag.valkorDeadConnects++;
     diag.addBleEvent(DateTime.now(), BleEvent.forcedReconnect, why);
     await _teardown();
     recovery.onLost(DateTime.now(), why);
@@ -1152,6 +1197,7 @@ class CollarLink extends ChangeNotifier {
       recovery.onHistoryDone(now);
       notifyListeners();
     }
+    _historyHousekeeping(now);
     switch (recoveryActionDue(now)) {
       case RecoveryAction.resubscribe:
         recovery.resubscribes++;
@@ -1398,7 +1444,77 @@ class CollarLink extends ChangeNotifier {
       v.onSubscribed(DateTime.now());
     } catch (e) {
       v.onSubscribeError(DateTime.now(), CollarDiagnostics.bleErrorText(e));
+      diag.valkorSubscribeErrors++;
       diag.lastError = tr('Kanał Valkor: {0}', [CollarDiagnostics.bleErrorText(e)]);
+      // 0.27.5: np. GATT INVALID HANDLE – telefon używa uchwytów z poprzedniego firmware.
+      // Raz na połączenie: odświeżenie pamięci usług i ponowna subskrypcja.
+      if (_gattRefreshedThisConn) return;
+      final fresh = await _refreshServices(id, tr('błąd subskrypcji Valkor: {0}', [CollarDiagnostics.bleErrorText(e)]));
+      if (fresh == null) return;
+      if (!hasService(fresh, ValkorBle.service)) {
+        _valkorUnavailable = true;
+        valkorService = ValkorService.missing;
+        diag.valkorService = valkorService.name;
+        diag.addBleEvent(DateTime.now(), BleEvent.valkorMissing, tr('brak po odświeżeniu usług'));
+        notifyListeners();
+        return;
+      }
+      try {
+        await bleOp(() => UniversalBle.subscribeNotifications(id, ValkorBle.service, ValkorBle.data));
+        v.onSubscribed(DateTime.now());
+      } catch (e2) {
+        v.onSubscribeError(DateTime.now(), CollarDiagnostics.bleErrorText(e2));
+        diag.valkorSubscribeErrors++;
+      }
+    }
+  }
+
+  @visibleForTesting
+  void noteReadFailForTest() => _readFails++;
+
+  /// Usługa Valkor przy bieżącym połączeniu.
+  ValkorService valkorService = ValkorService.unknown;
+  bool _gattRefreshedThisConn = false;
+
+  /// Kanał Valkor niedostępny w tym połączeniu (usługa znikła po odświeżeniu) –
+  /// bez wymuszonych ponownych połączeń, żeby nie zapętlić rozłączeń.
+  bool _valkorUnavailable = false;
+
+  /// Po tylu połączeniach z rzędu bez żadnego pakietu Valkor (subskrypcja nieudana)
+  /// aplikacja przestaje wymuszać ponowne łączenie z powodu kanału Valkor.
+  static const valkorMaxDeadConnects = 3;
+
+  /// Czy wymuszone ponowne łączenie z powodu kanału Valkor jest jeszcze dozwolone.
+  bool get valkorReconnectAllowed => !_valkorUnavailable && diag.valkorDeadConnects < valkorMaxDeadConnects;
+
+  static bool hasService(List<BleService> services, String uuid) =>
+      services.any((s) => s.uuid.toLowerCase() == uuid);
+
+  /// Czy Software Revision z Device Information wskazuje firmware Valkor Track.
+  static bool revIsValkor(String? rev) => rev != null && rev.contains('Valkor Track');
+
+  Future<String?> _readSoftwareRev(String id) async {
+    try {
+      final b = await bleOp(() => UniversalBle.read(id, DisBle.service, DisBle.softwareRev), retries: 0);
+      final s = utf8.decode(b, allowMalformed: true).replaceAll('\u0000', '').trim();
+      return s.isEmpty ? null : s;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Odświeżenie pamięci usług GATT w telefonie (Android, raz na połączenie).
+  Future<List<BleService>?> _refreshServices(String id, String why) async {
+    if (defaultTargetPlatform != TargetPlatform.android || _gattRefreshedThisConn) return null;
+    _gattRefreshedThisConn = true;
+    diag.gattRefreshes++;
+    diag.addBleEvent(DateTime.now(), BleEvent.gattRefresh, why);
+    try {
+      return await UniversalBle.discoverServices(id,
+          platformConfig: DiscoverServicesPlatformConfig(android: AndroidDiscoverServicesOptions(clearGattCache: true)));
+    } catch (e) {
+      diag.lastError = tr('Odświeżenie usług: {0}', [CollarDiagnostics.bleErrorText(e)]);
+      return null;
     }
   }
 
@@ -1433,7 +1549,10 @@ class CollarLink extends ChangeNotifier {
   @visibleForTesting
   RecoveryAction recoveryActionDue(DateTime now) {
     if (state != CollarState.connected || _expectReboot || _reiniting || _opening) return RecoveryAction.none;
-    final v = valkor;
+    final v0 = valkor;
+    // 0.27.5: kanał Valkor niedostępny albo martwy w kolejnych połączeniach – bez pętli
+    // ponownych połączeń (Meshtastic działa dalej, odczyty kolejki pilnują łącza).
+    final v = (v0 != null && v0.lastRxThisConnection == null && !valkorReconnectAllowed) ? null : v0;
     final since = v == null ? null : (v.lastRxThisConnection ?? v.subscribedAt ?? v.detectedThisConnectionAt);
     final silentSec = valkorLimits.channelSilentSec;
     if (v != null && since != null && now.difference(since).inMilliseconds / 1000 >= silentSec + 1) {
@@ -1478,17 +1597,97 @@ class CollarLink extends ChangeNotifier {
 
   /// Po połączeniu: odczyt informacji, tryb z aplikacji i pobranie historii z trackera.
   Future<void> _startValkor({bool sync = true}) async {
-    if (valkor == null) return;
+    if (valkor == null || _valkorUnavailable) return;
     try {
       await _writeValkor(valkorCommand(ValkorCmd.getInfo, token: 1));
       await _writeValkor(valkorCommand(ValkorCmd.setMode, token: 2, arg: valkorModeFor(mode).code));
+      final v = valkor!;
+      // 0.27.4: przy ponownym połączeniu możliwości trackera są już znane – tryb
+      // szczegółów (i jawnego potwierdzania historii) włączamy PRZED prośbą o historię.
+      if (v.supportsDetail && !v.detailRequested) {
+        v.detailRequested = true;
+        await _writeValkor(valkorCommand(ValkorCmd.setDetail, token: 4, arg: _detailArg(v)));
+      }
       if (sync) {
-        valkor!.onHistoryRequested(DateTime.now());
-        await _writeValkor(valkorCommand(ValkorCmd.syncHistory, token: 3));
+        v.onHistoryRequested(DateTime.now());
+        await _writeValkor(valkorCommand(ValkorCmd.syncHistory, token: _nextToken()));
       }
     } catch (e) {
       diag.lastError = tr('Kanał Valkor: {0}', [CollarDiagnostics.bleErrorText(e)]);
     }
+  }
+
+  int _token = 10;
+
+  /// Token komendy (protokół 1.3 odsyła go w Ack): 10–250, nigdy 0–9 (stałe tokeny startu).
+  int _nextToken() {
+    _token = _token >= 250 ? 10 : _token + 1;
+    return _token;
+  }
+
+  /// SET_DETAIL: bit0 szczegóły, bit1 jawne potwierdzanie historii (protokół 1.3).
+  static int _detailArg(ValkorSession v) => v.supportsHistoryAck ? 3 : 1;
+
+  /// Ponowienie prośby o historię i potwierdzenia odebranej historii (co 1 s z [_tickPoll]).
+  void _historyHousekeeping(DateTime now) {
+    final v = valkor;
+    if (v == null) return;
+    if (v.historyRetryDue(now)) {
+      v.onHistoryRetry(now);
+      diag.addBleEvent(now, BleEvent.valkorReinit, tr('ponowienie prośby o historię'));
+      unawaited(_writeValkor(valkorCommand(ValkorCmd.syncHistory, token: _nextToken())).catchError((Object _) {}));
+    } else if (v.historyGiveUpDue(now)) {
+      v.onHistoryGiveUp(now);
+      recovery.onHistoryDone(now);
+      notifyListeners();
+    }
+    _sendHistoryAck();
+  }
+
+  void _sendHistoryAck() {
+    final v = valkor;
+    if (v == null) return;
+    final n = v.historyAckDue();
+    if (n <= 0) return;
+    final k = n > 0xFFFF ? 0xFFFF : n;
+    v.onHistoryAckSent(k);
+    unawaited(_writeValkor(valkorCommand(ValkorCmd.historyAck, token: _nextToken(), arg16: k)).catchError((Object _) {
+      v.historyUnacked += k; // nie dotarło – potwierdzimy przy następnej okazji
+    }));
+  }
+
+  /// Restart / włączenie odbiornika GNSS w trackerze (panel deweloperski,
+  /// protokół 1.3). [what]: 1 restart, 2 restart z RESET, 3 włącz.
+  /// Zwraca null po wysłaniu albo opis, dlaczego nie można.
+  Future<String?> gnssControl(int what) async {
+    final v = valkor;
+    if (v == null || state != CollarState.connected) return tr('Najpierw połącz tracker Valkor.');
+    if (!v.supportsGnssHealth) return tr('Ten firmware nie ma restartu GNSS (wymagany Valkor Track 0.1.3).');
+    try {
+      v.lastGnssControlAt = DateTime.now();
+      await _writeValkor(valkorCommand(ValkorCmd.gnssControl, token: _nextToken(), arg: what));
+      return null;
+    } catch (e) {
+      return CollarDiagnostics.bleErrorText(e);
+    }
+  }
+
+  /// Dlaczego tracker nie podaje pozycji – przyczyna po stronie odbiornika GNSS
+  /// (null = brak znanego problemu). Firmware 0.1.3: pakiet GnssHealth;
+  /// starsze: ustawienie `gps_mode` z konfiguracji Meshtastic i liczniki NMEA.
+  String? gnssProblem(DateTime now) {
+    final v = valkor;
+    final g = v?.gnssHealth;
+    if (g != null && g.state.receiverFault) return ValkorSession.gnssHealthText(g.state);
+    if (g != null && g.state == ValkorGnssHealth.recovering) return ValkorSession.gnssHealthText(g.state);
+    if (g == null && config.known && config.gpsMode == 0) {
+      return tr('GPS wyłączony w ustawieniach trackera (np. 3 kliknięcia przycisku)');
+    }
+    final p = v?.perf, d = v?.diag;
+    if (g == null && p != null && d != null && p.nmeaOk == 0 && p.nmeaBad == 0 && d.uptimeS >= 60) {
+      return tr('Brak danych z odbiornika GPS (0 zdań NMEA) – sprawdź, czy GPS nie jest wyłączony (3 kliknięcia przycisku)');
+    }
+    return null;
   }
 
   Future<void> _writeValkor(Uint8List data) async {
@@ -1520,6 +1719,8 @@ class CollarLink extends ChangeNotifier {
       ValkorFixDetail d => d.h,
       ValkorGnssStats g => g.h,
       ValkorTrackerLink l => l.h,
+      ValkorGnssHealthPacket g => g.h,
+      ValkorHistorySync s => s.h,
       ValkorUnknown u => u.h,
       _ => null,
     };
@@ -1528,6 +1729,7 @@ class CollarLink extends ChangeNotifier {
       return;
     }
     v.onPacket(t);
+    diag.valkorDeadConnects = 0;
     v.firmware = h.firmware;
     v.deviceMode = ValkorMode.fromCode(h.mode) ?? v.deviceMode;
     v.insecure = h.insecure;
@@ -1544,7 +1746,8 @@ class CollarLink extends ChangeNotifier {
         recovery.onLivePosition(t);
         v.lastPosition = p;
         v.lastPositionAt = t;
-        if (p.batteryPct != null) nodes[node]!.battery = p.batteryPct;
+        v.battery.add(t, p.batteryPct, p.batteryMv);
+        if (p.batteryPct != null) nodes[node]!.battery = v.battery.pct ?? p.batteryPct;
         if (p.batteryMv != null) v.batteryMv = p.batteryMv;
         handleEvents([MeshPositionEvent(node, valkorToMesh(p), valkor: true, valkorPacket: p)], now: t);
         return; // handleEvents powiadamia słuchaczy
@@ -1559,7 +1762,8 @@ class CollarLink extends ChangeNotifier {
         if (s.gnss == ValkorGnss.searching || s.gnss == ValkorGnss.lost) {
           nodes[node]!.qValkor.noFix(everHadFix: s.lastFixAgeMs != null);
         }
-        if (s.batteryPct != null) nodes[node]!.battery = s.batteryPct;
+        v.battery.add(t, s.batteryPct, s.batteryMv);
+        if (s.batteryPct != null) nodes[node]!.battery = v.battery.pct ?? s.batteryPct;
         if (s.batteryMv != null) v.batteryMv = s.batteryMv;
       case ValkorInfo i:
         v.info = i;
@@ -1567,7 +1771,7 @@ class CollarLink extends ChangeNotifier {
         // Firmware 0.1.1 nie ma tej możliwości – nic nie wysyłamy.
         if (v.supportsDetail && !v.detailRequested) {
           v.detailRequested = true;
-          unawaited(_writeValkor(valkorCommand(ValkorCmd.setDetail, token: 4, arg: 1)).catchError((Object err) {
+          unawaited(_writeValkor(valkorCommand(ValkorCmd.setDetail, token: 4, arg: _detailArg(v))).catchError((Object err) {
             v.detailRequested = false;
             diag.lastError = tr('Kanał Valkor: {0}', [CollarDiagnostics.bleErrorText(err)]);
           }));
@@ -1579,6 +1783,17 @@ class CollarLink extends ChangeNotifier {
         v.gnssStats = g;
       case ValkorTrackerLink l:
         v.onTrackerLink(l);
+      case ValkorGnssHealthPacket g:
+        v.gnssHealth = g;
+        v.gnssHealthAt = t;
+        if (g.state.receiverFault || g.state == ValkorGnssHealth.recovering) {
+          nodes[node]!.qValkor.noFix(everHadFix: g.ttffBootMs != null || g.ttffLastMs != null);
+        }
+      case ValkorHistorySync s:
+        final was = v.historySync;
+        v.onHistorySyncPacket(s, t);
+        if (was != HistorySync.done && v.historySync == HistorySync.done) recovery.onHistoryDone(t);
+        if (s.state == ValkorHistorySync.waitingAck) _sendHistoryAck();
       case ValkorDiag d:
         v.onDiag(d);
       case ValkorPerf p:
@@ -1588,6 +1803,8 @@ class CollarLink extends ChangeNotifier {
       case ValkorAck a:
         v.lastAck = a;
         if (a.command == ValkorCmd.syncHistory) v.onHistoryAck(a.value, t);
+        if (a.command == ValkorCmd.setDetail && a.ok) v.historyExplicitAck = (a.value & 2) != 0;
+        if (a.command == ValkorCmd.gnssControl) v.lastGnssControlAck = a;
     }
     notifyListeners();
   }
@@ -1896,8 +2113,16 @@ class CollarLink extends ChangeNotifier {
     final v = valkor;
     ConnIndicator valkorInd() {
       final name = tr('Valkor BLE');
+      // 0.27.5: firmware Valkor (Device Information), a usługi Valkor brak – tracker niezgodny.
+      if (state == CollarState.connected && (valkorService == ValkorService.missing || _valkorUnavailable)) {
+        return ConnIndicator(name, IndicatorLevel.bad, tr('brak usługi Valkor mimo firmware Valkor – tracker niezgodny'));
+      }
       if (v == null) return ConnIndicator(name, IndicatorLevel.na, tr('brak usługi Valkor (zwykły Meshtastic)'));
       if (state != CollarState.connected) return ConnIndicator(name, IndicatorLevel.bad, tr('Bluetooth rozłączony'));
+      if (v.lastRxThisConnection == null && !valkorReconnectAllowed) {
+        return ConnIndicator(name, IndicatorLevel.bad,
+            tr('kanał Valkor nie działa w {0} kolejnych połączeniach – wstrzymano ponowne łączenie', [diag.valkorDeadConnects]));
+      }
       final m = diag.mtu;
       if (m != null && m < ValkorBle.minMtu) {
         return ConnIndicator(name, IndicatorLevel.bad, tr('za małe MTU: {0} (wymagane {1})', [m, ValkorBle.minMtu]));
@@ -2004,6 +2229,9 @@ class CollarLink extends ChangeNotifier {
     _expectReboot = false;
     _bleChain = Future.value();
     valkor = null;
+    valkorService = ValkorService.unknown;
+    _gattRefreshedThisConn = false;
+    _valkorUnavailable = false;
     valkorWriteOverride = null;
     recovery
       ..resetSession()

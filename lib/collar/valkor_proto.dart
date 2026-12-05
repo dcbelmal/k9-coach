@@ -13,7 +13,21 @@ class ValkorBle {
   static const minMtu = 67;
 }
 
-enum ValkorType { position, status, info, diag, ack, perf, buildInfo, fixDetail, gnssStats, trackerLink, unknown }
+enum ValkorType {
+  position,
+  status,
+  info,
+  diag,
+  ack,
+  perf,
+  buildInfo,
+  fixDetail,
+  gnssStats,
+  trackerLink,
+  gnssHealth,
+  historySync,
+  unknown
+}
 
 /// Tryby firmware (bajt trybu w pakietach i komendzie SET_MODE).
 enum ValkorMode {
@@ -159,8 +173,143 @@ class ValkorDiag {
 class ValkorAck {
   final ValkorHeader h;
   final int command, result, value;
-  const ValkorAck(this.h, {required this.command, required this.result, required this.value});
+
+  /// Protokół 1.3: token komendy (firmware 0.1.2 przysyła 0).
+  final int token;
+  const ValkorAck(this.h, {required this.command, required this.result, required this.value, this.token = 0});
   bool get ok => result == 0;
+
+  /// Protokół 1.3: 5 = zajęte (spróbuj później), 6 = niemożliwe, 7 = już w tym stanie.
+  bool get busy => result == 5;
+  bool get notPossible => result == 6;
+  bool get nothingToDo => result == 7;
+}
+
+/// Stan odbiornika GNSS zmierzony przez tracker (pakiet GnssHealth, typ 11,
+/// protokół 1.3, firmware 0.1.3+).
+enum ValkorGnssHealth {
+  unknown,
+  disabledByConfig,
+  notPresent,
+  initializing,
+  poweredDown,
+  starting,
+  noData,
+  badData,
+  noFix,
+  fix,
+  recovering,
+  failed;
+
+  /// Tracker ma działający odbiornik, który mówi (szuka albo ma fix).
+  bool get receiverTalking => this == noFix || this == fix;
+
+  /// Odbiornik nie dostarcza danych z przyczyny sprzętowej / konfiguracyjnej –
+  /// to NIE jest „szukanie satelitów”.
+  bool get receiverFault =>
+      this == disabledByConfig || this == notPresent || this == noData || this == badData || this == failed;
+
+  String get csv => name;
+
+  /// Pięć stanów do diagnostyki (0.27.4): wyłączony, szuka satelitów, brak
+  /// komunikacji NMEA, prawidłowa pozycja, odzyskiwanie. Pozostałe stany
+  /// (uśpiony w ECO, start, inicjalizacja) to „inne”.
+  String get category => switch (this) {
+        disabledByConfig || notPresent => 'gnss_wylaczony',
+        noFix => 'szuka_satelitow',
+        noData || badData || failed => 'brak_komunikacji_nmea',
+        fix => 'prawidlowa_pozycja',
+        recovering => 'odzyskiwanie',
+        _ => 'inne',
+      };
+}
+
+class ValkorGnssHealthPacket {
+  final ValkorHeader h;
+  final ValkorGnssHealth state;
+  final int? configMode, powerState, model;
+  final int flags, startKind, attempt, autoAttempts, autoSuccess, manualRequests, lastResult, lastLevel;
+  final int bytes, sentences;
+  final int? silenceMs, ttffLastMs, ttffBootMs, startAgeS, lastRecoveryAgeS;
+  final int stateAgeS, noDataEvents, disabledEvents, maxSilenceS, fixesSinceStart;
+  const ValkorGnssHealthPacket(this.h,
+      {required this.state,
+      this.configMode,
+      this.powerState,
+      this.model,
+      required this.flags,
+      required this.startKind,
+      required this.attempt,
+      required this.autoAttempts,
+      required this.autoSuccess,
+      required this.manualRequests,
+      required this.lastResult,
+      required this.lastLevel,
+      required this.bytes,
+      required this.sentences,
+      this.silenceMs,
+      this.ttffLastMs,
+      this.ttffBootMs,
+      required this.stateAgeS,
+      this.startAgeS,
+      this.lastRecoveryAgeS,
+      required this.noDataEvents,
+      required this.disabledEvents,
+      required this.maxSilenceS,
+      required this.fixesSinceStart});
+  bool get recovering => flags & 8 != 0;
+  bool get autoAllowed => flags & 16 != 0;
+  bool get driverPresent => flags & 1 != 0;
+  /// Firmware 0.1.3: GNSS nie da się wyłączyć przyciskiem, a wyłączony
+  /// w ustawieniach jest włączany z powrotem automatycznie.
+  bool get keepEnabled => flags & 32 != 0;
+  /// Przy tym uruchomieniu GPS był zapisany jako wyłączony i firmware go włączył.
+  bool get forcedAtBoot => flags & 64 != 0;
+
+  static String startKindCsv(int k) => switch (k) {
+        1 => 'uruchomienie',
+        2 => 'wybudzenie',
+        3 => 'auto_odzyskanie',
+        4 => 'restart_reczny',
+        5 => 'wlaczenie',
+        6 => 'auto_wlaczenie',
+        _ => 'brak',
+      };
+}
+
+/// Stan pobierania historii w trackerze (pakiet HistorySync, typ 12, protokół 1.3).
+class ValkorHistorySync {
+  final ValkorHeader h;
+  final int syncId, state, announced, sentThisSync, unsent, inflight, capacity;
+  final DateTime? oldest, newest;
+  final int overwrittenTotal, overwrittenSinceSync, confirmedTotal;
+  final bool explicitAck;
+  const ValkorHistorySync(this.h,
+      {required this.syncId,
+      required this.state,
+      required this.announced,
+      required this.sentThisSync,
+      required this.unsent,
+      required this.inflight,
+      required this.capacity,
+      this.oldest,
+      this.newest,
+      required this.overwrittenTotal,
+      required this.overwrittenSinceSync,
+      required this.confirmedTotal,
+      required this.explicitAck});
+
+  static const idle = 0, sending = 1, waitingAck = 2, complete = 3, stopped = 4, interrupted = 5, empty = 6;
+  bool get finished => state == complete || state == empty;
+  String get stateCsv => switch (state) {
+        sending => 'wysylanie',
+        waitingAck => 'czeka_na_potwierdzenie',
+        complete => 'zakonczona',
+        stopped => 'zatrzymana',
+        interrupted => 'przerwana',
+        empty => 'pusta',
+        _ => 'brak',
+      };
 }
 
 /// Pomiary czasu i stanu z trackera (typ 6, protokół 1.1). Okno ≈ 10 s.
@@ -229,7 +378,12 @@ class ValkorCmd {
   static const getInfo = 1, setMode = 2, syncHistory = 3, clearHistory = 4, getDiag = 5, stopHistory = 6;
 
   /// Protokół 1.2 (firmware 0.1.2+): 1 = wysyłaj FixDetail i GnssStats.
+  /// Protokół 1.3: bit 1 = aplikacja potwierdza historię (HistoryAck).
   static const setDetail = 7;
+
+  /// Protokół 1.3: restart / włączenie GNSS (argument: 0 raport, 1 restart,
+  /// 2 restart + RESET, 3 włącz) i potwierdzenie odebranej historii (u16).
+  static const gnssControl = 8, historyAck = 9;
 }
 
 /// Bity możliwości z pakietu Info.
@@ -240,6 +394,10 @@ class ValkorCap {
   /// Firmware 0.1.2 (po teście 27.11): pakiet LinkStats (typ 10), historia
   /// trzymana do potwierdzenia dostarczenia.
   static const linkStats = 1 << 10;
+
+  /// Protokół 1.3 (firmware 0.1.3): GnssHealth + GnssControl, HistorySync +
+  /// HistoryAck, kolejka komend (każda komenda dostaje Ack z tokenem).
+  static const gnssHealth = 1 << 11, historyAck = 1 << 12, cmdQueue = 1 << 13, gnssLocked = 1 << 14;
 }
 
 /// Flagi pakietu FixDetail (protokół 1.2).
@@ -345,6 +503,10 @@ class ValkorTrackerLink {
   final int? rssiNow, rssiMin, rssiAvg;
   final bool syncActive;
   final int connects, connectedS;
+
+  /// Protokół 1.3: komendy odrzucone (pełna kolejka) / wykonane z opóźnieniem,
+  /// ponowne wysyłki historii. null = firmware 0.1.2.
+  final int? commandsDropped, commandsDeferred, historyRetransmits;
   const ValkorTrackerLink(this.h,
       {required this.historyUnsent,
       required this.historyInflight,
@@ -360,7 +522,10 @@ class ValkorTrackerLink {
       this.rssiAvg,
       required this.syncActive,
       required this.connects,
-      required this.connectedS});
+      required this.connectedS,
+      this.commandsDropped,
+      this.commandsDeferred,
+      this.historyRetransmits});
 }
 
 int valkorCrc16(List<int> data, [int? len]) {
@@ -376,8 +541,15 @@ int valkorCrc16(List<int> data, [int? len]) {
 }
 
 /// Ramka komendy: 0x56, 0x01, komenda, token, [argument], CRC16 (LE).
-Uint8List valkorCommand(int command, {int token = 0, int? arg}) {
-  final b = <int>[0x56, 1, command & 0xFF, token & 0xFF, if (arg != null) arg & 0xFF];
+Uint8List valkorCommand(int command, {int token = 0, int? arg, int? arg16}) {
+  final b = <int>[
+    0x56,
+    1,
+    command & 0xFF,
+    token & 0xFF,
+    if (arg != null) arg & 0xFF,
+    if (arg16 != null) ...[arg16 & 0xFF, (arg16 >> 8) & 0xFF],
+  ];
   final c = valkorCrc16(b);
   return Uint8List.fromList([...b, c & 0xFF, c >> 8]);
 }
@@ -407,6 +579,8 @@ Object? decodeValkor(List<int> raw) {
     8 => ValkorType.fixDetail,
     9 => ValkorType.gnssStats,
     10 => ValkorType.trackerLink,
+    11 => ValkorType.gnssHealth,
+    12 => ValkorType.historySync,
     _ => ValkorType.unknown,
   };
   final h = ValkorHeader(
@@ -483,7 +657,7 @@ Object? decodeValkor(List<int> raw) {
           latencyMaxMs: u16(p + 40));
     case ValkorType.ack:
       if (n < 22) return null;
-      return ValkorAck(h, command: u8(p), result: u8(p + 1), value: u8(p + 2));
+      return ValkorAck(h, command: u8(p), result: u8(p + 1), value: u8(p + 2), token: u8(p + 3));
     case ValkorType.perf:
       if (n < 64) return null;
       final lastAge = u16(p + 18), temp = d.getInt16(p + 40, Endian.little), cpu = u16(p + 42), fs = u16(p + 44);
@@ -584,7 +758,58 @@ Object? decodeValkor(List<int> raw) {
           rssiAvg: dbm(p + 32),
           syncActive: u8(p + 33) != 0,
           connects: u16(p + 34),
-          connectedS: u32(p + 36));
+          connectedS: u32(p + 36),
+          commandsDropped: n >= 64 ? u16(p + 40) : null,
+          commandsDeferred: n >= 64 ? u16(p + 42) : null,
+          historyRetransmits: n >= 64 ? u16(p + 44) : null);
+    case ValkorType.gnssHealth:
+      if (n < 64) return null;
+      int? b8(int v) => v == 0xFF ? null : v;
+      int? n32(int v) => v == 0 ? null : v;
+      final st = u8(p);
+      final sil = u32(p + 20), sa = u16(p + 34), ra = u16(p + 36);
+      return ValkorGnssHealthPacket(h,
+          state: st < ValkorGnssHealth.values.length ? ValkorGnssHealth.values[st] : ValkorGnssHealth.unknown,
+          configMode: b8(u8(p + 1)),
+          powerState: b8(u8(p + 2)),
+          model: b8(u8(p + 3)),
+          flags: u8(p + 4),
+          startKind: u8(p + 5),
+          attempt: u8(p + 6),
+          autoAttempts: u8(p + 7),
+          autoSuccess: u8(p + 8),
+          manualRequests: u8(p + 9),
+          lastResult: u8(p + 10),
+          lastLevel: u8(p + 11),
+          bytes: u32(p + 12),
+          sentences: u32(p + 16),
+          silenceMs: sil == 0xFFFFFFFF ? null : sil,
+          ttffLastMs: n32(u32(p + 24)),
+          ttffBootMs: n32(u32(p + 28)),
+          stateAgeS: u16(p + 32),
+          startAgeS: sa == 0xFFFF ? null : sa,
+          lastRecoveryAgeS: ra == 0xFFFF ? null : ra,
+          noDataEvents: u16(p + 38),
+          disabledEvents: u16(p + 40),
+          maxSilenceS: u16(p + 42),
+          fixesSinceStart: u16(p + 44));
+    case ValkorType.historySync:
+      if (n < 52) return null;
+      DateTime? utc(int v) => v == 0 ? null : DateTime.fromMillisecondsSinceEpoch(v * 1000, isUtc: true);
+      return ValkorHistorySync(h,
+          syncId: u8(p),
+          state: u8(p + 1),
+          announced: u16(p + 2),
+          sentThisSync: u16(p + 4),
+          unsent: u16(p + 6),
+          inflight: u16(p + 8),
+          capacity: u16(p + 10),
+          oldest: utc(u32(p + 12)),
+          newest: utc(u32(p + 16)),
+          overwrittenTotal: u32(p + 20),
+          overwrittenSinceSync: u32(p + 24),
+          confirmedTotal: u32(p + 28),
+          explicitAck: u8(p + 32) != 0);
     case ValkorType.unknown:
       return ValkorUnknown(h);
   }

@@ -288,6 +288,7 @@ class TrainingSession {
   String notes;
   bool done;
   String? trackRef; // trasa GPS zapisana w pliku
+  String? diagRef; // 0.27.4: diagnostyka spaceru z trackerem (CSV w pliku)
   int? movingSec; // czas ruchu bez pauz
   double? maxSpeedKmh;
   int? bestKmSec; // najszybszy kilometr
@@ -307,6 +308,7 @@ class TrainingSession {
     this.notes = '',
     this.done = true,
     this.trackRef,
+    this.diagRef,
     this.movingSec,
     this.maxSpeedKmh,
     this.bestKmSec,
@@ -326,6 +328,7 @@ class TrainingSession {
         'notes': notes,
         'done': done,
         'track': trackRef,
+        if (diagRef != null) 'diag': diagRef,
         'movingSec': movingSec,
         'maxSpeed': maxSpeedKmh,
         'bestKm': bestKmSec,
@@ -342,6 +345,7 @@ class TrainingSession {
         notes: j['notes'] ?? '',
         done: j['done'] ?? true,
         trackRef: j['track'],
+        diagRef: j['diag'] is String ? j['diag'] : null,
         movingSec: jsonInt(j['movingSec']),
         maxSpeedKmh: (j['maxSpeed'] as num?)?.toDouble(),
         bestKmSec: jsonInt(j['bestKm']),

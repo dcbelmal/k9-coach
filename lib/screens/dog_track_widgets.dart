@@ -94,6 +94,14 @@ class DogStatsCard extends StatelessWidget {
             ),
           ]),
         ],
+        if (s.maxGnssSpeedMs != null) ...[
+          const SizedBox(height: 8),
+          Text(
+            tr('Maks. prędkość liczona z trasy (odcinek ≥ 3 s). Chwilowa prędkość z GPS obroży: {0} km/h.',
+                [_kmh(s.maxGnssSpeedMs)]),
+            style: const TextStyle(color: K9.muted, fontSize: 12),
+          ),
+        ],
         const SizedBox(height: 8),
         Text(
           s.medianIntervalSec == null

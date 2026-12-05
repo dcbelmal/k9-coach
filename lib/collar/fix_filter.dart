@@ -749,6 +749,42 @@ class CollarDiagnostics {
   /// z nich wystąpiło, gdy połączenie było już zerwane (skutek utraty, nie
   /// osobny problem).
   final Map<String, int> bleErrorCodes = {};
+
+  /// 0.27.4: rozłączenia wg przyczyny podanej przez system.
+  final Map<String, int> disconnectReasons = {};
+  DateTime? lastDisconnectAt;
+  String? lastDisconnectReason;
+
+  // 0.27.5: usługa Valkor po aktualizacji firmware (pamięć GATT telefonu).
+  /// Software Revision z usługi Device Information (np. „Valkor Track 0.1.3b-alpha b21 …”).
+  String? softwareRev;
+  /// Stan usługi Valkor przy ostatnim połączeniu: obecna / brak (zwykły Meshtastic) / brak mimo firmware Valkor.
+  String valkorService = 'nieznany';
+  /// Odświeżenia pamięci usług GATT w telefonie (Android) po błędzie lub braku usługi Valkor.
+  int gattRefreshes = 0;
+  /// Błędy subskrypcji kanału Valkor (np. GATT INVALID HANDLE przy starej pamięci usług).
+  int valkorSubscribeErrors = 0;
+  /// Połączenia z rzędu, w których kanał Valkor nie dał żadnego pakietu (limit pętli ponownych połączeń).
+  int valkorDeadConnects = 0;
+
+  void noteDisconnect(String reason, [DateTime? at]) {
+    disconnectReasons[reason] = (disconnectReasons[reason] ?? 0) + 1;
+    lastDisconnectAt = at ?? DateTime.now();
+    lastDisconnectReason = reason;
+  }
+
+  /// Krótka nazwa przyczyny rozłączenia (kody HCI Androida w nawiasie).
+  static String disconnectReason(String? code, Object? native) {
+    final n = native == null ? '' : ' $native';
+    return switch (code) {
+      'connectionTimeout' => 'utrata_zasiegu$n',
+      'deviceDisconnected' => 'tracker_zamknal$n',
+      'connectionFailed' => 'nieudane_polaczenie$n',
+      'connectionLimitExceeded' => 'limit_polaczen$n',
+      null => 'bez_kodu$n',
+      _ => '$code$n',
+    }.trim();
+  }
   int bleErrorsWhileDown = 0;
   DateTime? lastBleErrorAt;
 
@@ -976,6 +1012,14 @@ class CollarDiagnostics {
       'bluetooth;ponowne_polaczenia;$reconnects',
       'bluetooth;bledy_wg_kodu;${bleErrorCodes.entries.map((e) => '${e.key}=${e.value}').join(',')}',
       'bluetooth;bledy_po_utracie_polaczenia;$bleErrorsWhileDown',
+      'bluetooth;rozlaczenia_wg_przyczyny;${disconnectReasons.entries.map((e) => '${e.key}=${e.value}').join(',')}',
+      'bluetooth;ostatnie_rozlaczenie;${lastDisconnectAt?.toIso8601String() ?? ''};${lastDisconnectReason ?? ''}',
+      'bluetooth;phy_rzeczywiste;niedostepne (brak API w systemie/wtyczce)',
+      'bluetooth;wersja_oprogramowania_dis;${(softwareRev ?? '').replaceAll(';', ',')}',
+      'bluetooth;usluga_valkor;$valkorService',
+      'bluetooth;odswiezenia_pamieci_gatt;$gattRefreshes',
+      'bluetooth;bledy_subskrypcji_valkor;$valkorSubscribeErrors',
+      'bluetooth;polaczenia_bez_danych_valkor_z_rzedu;$valkorDeadConnects',
       ...extra,
     ].join('\n');
   }
@@ -995,6 +1039,9 @@ class CollarDiagnostics {
     _lastRxAt = null;
     bleEvents.clear();
     bleErrorCodes.clear();
+    disconnectReasons.clear();
+    lastDisconnectAt = null;
+    lastDisconnectReason = null;
     bleErrorsWhileDown = 0;
     lastBleErrorAt = null;
     historical = 0;
@@ -1003,6 +1050,9 @@ class CollarDiagnostics {
     mtuAt = null;
     mtuAttempts = 0;
     mtuError = null;
+    softwareRev = null;
+    valkorService = 'nieznany';
+    gattRefreshes = valkorSubscribeErrors = valkorDeadConnects = 0;
     clockSamples.clear();
     lags.clear();
     log.clear();
@@ -1019,6 +1069,8 @@ class BleEvent {
   static const adapterOff = 'bluetooth_telefonu_wylaczony';
   static const adapterOn = 'bluetooth_telefonu_wlaczony';
   static const forcedReconnect = 'wymuszone_ponowne_polaczenie';
+  static const gattRefresh = 'odswiezenie_uslug_gatt';
+  static const valkorMissing = 'brak_uslugi_valkor';
 
   final DateTime at;
   final String kind;

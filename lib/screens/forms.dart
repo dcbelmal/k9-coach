@@ -248,6 +248,7 @@ class _TrainingFormState extends State<_TrainingForm> {
                     notes: notes.text.trim(),
                     done: done,
                     trackRef: widget.existing?.trackRef,
+                    diagRef: widget.existing?.diagRef,
                     movingSec: widget.existing?.movingSec,
                     maxSpeedKmh: widget.existing?.maxSpeedKmh,
                     bestKmSec: widget.existing?.bestKmSec,
