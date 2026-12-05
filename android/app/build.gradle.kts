@@ -96,4 +96,6 @@ flutter {
 
 dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
+    // 0.29.1: NotificationCompat z Live Updates (setRequestPromotedOngoing) i DecoratedCustomViewStyle.
+    implementation("androidx.core:core:1.19.0")
 }

@@ -1,6 +1,7 @@
 import 'dart:ui' show Color;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart' show MethodChannel, MethodCall;
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_timezone/flutter_timezone.dart';
 import 'package:timezone/data/latest_all.dart' as tzdata;
@@ -57,6 +58,76 @@ class Notifications {
       _ready = true;
     } catch (e) {
       logError('Powiadomienia niedostępne', e);
+    }
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      _card.setMethodCallHandler(_onCardCall);
+      await _loadCardVariant();
+    }
+  }
+
+  // --- 0.29.1: karta aktywności (natywnie: Live Update / własny widok / standard) ---
+  static const _card = MethodChannel('valkor/activity_card');
+
+  /// Wariant użyty ostatnio przez kartę: live_update / wlasny_widok / standard /
+  /// wtyczka (natywna karta niedostępna – powiadomienie z flutter_local_notifications).
+  String lastCardMode = '';
+
+  /// Wariant wymuszony w panelu testów (auto / live_update / wlasny_widok / standard).
+  String cardVariant = 'auto';
+  static const cardVariantKey = 'valkor_card_variant_v1';
+  static const cardVariants = ['auto', 'live_update', 'wlasny_widok', 'standard'];
+
+  Future<void> _loadCardVariant() async {
+    try {
+      final p = await SharedPreferences.getInstance();
+      final v = p.getString(cardVariantKey);
+      if (v != null && cardVariants.contains(v)) cardVariant = v;
+    } catch (_) {}
+  }
+
+  Future<void> setCardVariant(String v) async {
+    if (!cardVariants.contains(v)) return;
+    cardVariant = v;
+    try {
+      final p = await SharedPreferences.getInstance();
+      await SafePrefs.setString(p, cardVariantKey, v);
+    } catch (_) {}
+  }
+
+  /// Możliwości telefonu (wersja Androida, producent, dostępność Live Updates).
+  Future<Map<String, Object?>> cardInfo() async {
+    if (defaultTargetPlatform != TargetPlatform.android) return const {};
+    try {
+      final m = await _card.invokeMapMethod<String, Object?>('info');
+      return m ?? const {};
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  Future<void> _onCardCall(MethodCall call) async {
+    if (call.method != 'command') return;
+    final cmd = call.arguments as String?;
+    switch (cmd) {
+      case 'pauza':
+        onTrainingAction?.call(actionPause);
+      case 'wznow':
+        onTrainingAction?.call(actionResume);
+      case 'otworz':
+        onOpenTraining?.call();
+    }
+  }
+
+  /// Karta natywna; false = niedostępna (wtedy powiadomienie z wtyczki).
+  Future<bool> _showCard(Map<String, Object?> card) async {
+    if (defaultTargetPlatform != TargetPlatform.android || kIsWeb) return false;
+    try {
+      final mode = await _card.invokeMethod<String>('show', {...card, if (cardVariant != 'auto') 'force': cardVariant});
+      lastCardMode = mode ?? '';
+      return mode != null;
+    } catch (e) {
+      lastCardMode = 'brak_karty';
+      return false;
     }
   }
 
@@ -143,7 +214,10 @@ class Notifications {
       DateTime? chronoBase,
       List<String> lines = const [],
       String? htmlBig,
-      bool? paused}) async {
+      bool? paused,
+      Map<String, Object?>? card}) async {
+    if (card != null && await _showCard(card)) return;
+    lastCardMode = 'wtyczka';
     if (!_ready) return;
     try {
       await _plugin.show(
@@ -205,6 +279,11 @@ class Notifications {
   }
 
   Future<void> cancel(int id) async {
+    if (id == liveId && defaultTargetPlatform == TargetPlatform.android && !kIsWeb) {
+      try {
+        await _card.invokeMethod<void>('cancel');
+      } catch (_) {}
+    }
     if (!_ready) return;
     try {
       await _plugin.cancel(id: id);

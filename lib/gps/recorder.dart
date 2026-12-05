@@ -9,7 +9,6 @@ import 'package:latlong2/latlong.dart';
 
 import '../collar/collar_link.dart';
 import '../collar/tracker_driver.dart';
-import '../collar/fix_filter.dart' show FixSource;
 import 'dog_track_builder.dart';
 import '../dogs/dog_profiles.dart';
 import '../models.dart';
@@ -572,6 +571,7 @@ class TrackRecorder extends ChangeNotifier {
       title: c.title,
       body: c.body,
       htmlBig: c.html,
+      card: c.card,
       paused: state == RecState.paused,
       chronoBase: state == RecState.paused ? null : DateTime.now().subtract(Duration(milliseconds: _watch.elapsedMilliseconds)),
     );
@@ -627,8 +627,66 @@ class TrackRecorder extends ChangeNotifier {
       '${paused ? '${tr('Czas {0}', [time])} · ' : ''}<b>${esc(distText)}</b>',
       if (htmlLink.isNotEmpty) htmlLink,
     ].join('<br>');
-    return LiveCard(title, body, html, trackerLine: trackerLine, linkLine: linkLine);
+    // 0.29.1: dane karty natywnej (Live Update / własny widok / standard).
+    // Wartości z tych samych pól co ekran treningu (meters, dogMeters, avgPace);
+    // zmienia się tylko zapis: poniżej 1 km w metrach, tempo „—” przy zerowym.
+    final userDist = notifDistance(meters);
+    final dogDist = hasTracker ? notifDistance(dogMeters) : null;
+    final paceText = notifPace(avgPace);
+    String? shortInfo;
+    StatusLine? gpsS, linkS;
+    String? linkName;
+    if (hasTracker) {
+      gpsS = TrackerStatus.gps(col, now: now);
+      linkS = TrackerStatus.link(col, now: now);
+      linkName = dogNode != col.myNode ? tr('LoRa') : tr('Bluetooth');
+      final bat = col.nodes[dogNode]?.battery;
+      final age = dogLast == null ? null : now.difference(dogLast!.fixAt).inSeconds;
+      shortInfo = [
+        if (bat != null) bat > 100 ? tr('kabel') : '$bat%',
+        age == null ? tr('brak pozycji') : tr('{0} s temu', [age < 0 ? 0 : age]),
+      ].join(' · ');
+    }
+    String lv(IndicatorLevel l) => l.name;
+    final distLine = [
+      if (useGps) '${tr('Ty')} $userDist',
+      if (dogDist != null) '${tr('Pies')} $dogDist',
+      if (useGps) '${tr('Tempo')} $paceText',
+    ].join(' · ');
+    final stateText = paused ? tr('Pauza – {0}', [activity]) : tr('{0} trwa', [activity]);
+    final card = <String, Object?>{
+      'state': stateText,
+      'title': paused ? '$stateText · $time' : stateText,
+      'text': distLine.isEmpty ? tr('Stuknij, aby wrócić do treningu') : distLine,
+      'distLine': distLine.isEmpty ? tr('Stuknij, aby wrócić do treningu') : distLine,
+      'paused': paused,
+      'elapsedMs': _watch.elapsedMilliseconds,
+      'timeLabel': tr('Czas aktywności'),
+      'timeText': time,
+      'userLabel': tr('Ty'),
+      'user': useGps ? userDist : '—',
+      'dogLabel': tr('Pies'),
+      'dog': dogDist,
+      'paceLabel': tr('Tempo'),
+      'pace': useGps ? (paceText == '—' ? '—' : '$paceText /km') : '—',
+      'dogName': hasTracker && dogName != null && dogName.isNotEmpty ? dogName : null,
+      'gpsLabel': tr('GPS'),
+      'gpsLevel': gpsS == null ? null : lv(gpsS.level),
+      'link': linkName,
+      'linkLevel': linkS == null ? null : lv(linkS.level),
+      'short': shortInfo,
+      'pauseLabel': tr('Pauza'),
+      'resumeLabel': tr('Wznów'),
+      'chipPaused': tr('Pauza'),
+    };
+    return LiveCard(title, body, html, trackerLine: trackerLine, linkLine: linkLine, card: card);
   }
+
+  /// Dystans na karcie: poniżej 1 km w metrach („640 m”), potem „1,2 km”.
+  static String notifDistance(double m) => m < 1000 ? '${m < 0 ? 0 : m.round()} m' : '${fmtKm(m / 1000)} km';
+
+  /// Tempo na karcie: jak na ekranie treningu, przy zerowym dystansie „—”.
+  static String notifPace(double secPerKm) => secPerKm <= 0 ? '—' : fmtPace(secPerKm);
 
   String _paceText(double secPerKm) {
     if (secPerKm <= 0 || secPerKm > 3600) return '–';
@@ -669,5 +727,6 @@ class _Span {
 class LiveCard {
   final String title, body, html;
   final String? trackerLine, linkLine;
-  const LiveCard(this.title, this.body, this.html, {this.trackerLine, this.linkLine});
+  final Map<String, Object?> card;
+  const LiveCard(this.title, this.body, this.html, {this.trackerLine, this.linkLine, this.card = const {}});
 }

@@ -16,6 +16,7 @@ import '../gps/phone_location.dart';
 import '../gps/recorder.dart';
 import '../gps/tile_health.dart';
 import '../gps/track.dart';
+import '../notifications.dart';
 
 class WalkDiagnostics {
   static const schema = 1;
@@ -94,6 +95,7 @@ class WalkDiagnostics {
       'lora;rssi_sredni_dbm;${n(mean([for (final e in lora) e.loraRssi!.toDouble()]))}',
       'lora;snr_sredni_db;${n(mean([for (final e in lora) if (e.snr != null) e.snr!]), 2)}',
       'lora;pakiety_z_rssi;${lora.length}',
+      'powiadomienie;wariant_karty;${Notifications.instance.lastCardMode}',
       'tracker_przy_telefonie;bateria_proc;${c.direct ? '' : (TrackerStatus.receiverBattery(c) ?? '')}',
       '',
     ];

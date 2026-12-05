@@ -8,6 +8,7 @@ import '../collar/csv_file.dart';
 import '../collar/field_test.dart';
 import '../gps/phone_location.dart';
 import '../l10n/l10n.dart';
+import '../notifications.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 
@@ -55,6 +56,50 @@ class _FieldTestScreenState extends State<FieldTestScreen> {
           ),
         ]),
       );
+
+  Map<String, Object?>? _cardInfo;
+
+  /// 0.29.1: wariant karty na ekranie blokady (test na telefonie: Live Update /
+  /// własny widok / standard) i co telefon obsługuje.
+  Widget _lockCard() {
+    final n = Notifications.instance;
+    _cardInfo ??= {};
+    if (_cardInfo!.isEmpty) {
+      n.cardInfo().then((v) {
+        if (mounted && v.isNotEmpty) setState(() => _cardInfo = v);
+      });
+    }
+    final i = _cardInfo!;
+    String label(String v) => switch (v) {
+          'live_update' => tr('Live Update (Android 16+)'),
+          'wlasny_widok' => tr('Własny widok'),
+          'standard' => tr('Standardowe'),
+          'wtyczka' => tr('Standardowe (zapasowe)'),
+          _ => tr('Automatycznie'),
+        };
+    return K9Card(
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Text(tr('Karta na ekranie blokady'), style: const TextStyle(fontWeight: FontWeight.w700)),
+        const SizedBox(height: 4),
+        _row(tr('Android / producent'), i.isEmpty ? '–' : 'API ${i['sdk']} · ${i['manufacturer']}'),
+        _row(tr('Live Updates dostępne'), i.isEmpty ? '–' : (i['liveUpdates'] == true ? tr('tak') : tr('nie'))),
+        _row(tr('Ostatnio użyty wariant'), n.lastCardMode.isEmpty ? '–' : label(n.lastCardMode)),
+        const SizedBox(height: 6),
+        Wrap(spacing: 8, runSpacing: 6, children: [
+          for (final v in Notifications.cardVariants)
+            ChoiceChip(
+              key: ValueKey('card-$v'),
+              label: Text(label(v)),
+              selected: n.cardVariant == v,
+              onSelected: (_) async {
+                await n.setCardVariant(v);
+                if (mounted) setState(() {});
+              },
+            ),
+        ]),
+      ]),
+    );
+  }
 
   Future<void> _export(FieldTest t, {bool copy = false}) async {
     final text = t.csv(c);
@@ -223,6 +268,8 @@ class _FieldTestScreenState extends State<FieldTestScreen> {
         ),
         const SizedBox(height: 10),
         _indicators(),
+        const SizedBox(height: 10),
+        _lockCard(),
         const SizedBox(height: 10),
         if (a != null)
           _active(a)
